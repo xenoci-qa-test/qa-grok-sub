@@ -1,0 +1,25 @@
+name: qa-macapp-runner
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'qa-macapp/**'
+jobs:
+  mac-build:
+    runs-on: xenoci-macos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Build MacSample unsigned
+        working-directory: qa-macapp
+        run: >
+          xcodebuild -project MacSample.xcodeproj -scheme MacSample
+          -configuration Release -destination 'platform=macOS'
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Test MacLib package
+        working-directory: qa-macapp/pkgtests
+        run: swift test
