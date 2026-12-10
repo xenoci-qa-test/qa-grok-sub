@@ -1,0 +1,96 @@
+.gitignore
+  h_e90f0321dd544b 1-56
+LICENSE.txt
+  h_e90f0321dd544b 1-21
+README.md
+  h_e90f0321dd544b 1,3-66
+TODOListMVVM.xcodeproj/project.pbxproj
+  h_e90f0321dd544b 1-600
+TODOListMVVM.xcodeproj/project.xcworkspace/contents.xcworkspacedata
+  h_e90f0321dd544b 1-7
+TODOListMVVM.xcodeproj/xcuserdata/admin.xcuserdatad/xcschemes/xcschememanagement.plist
+  h_e90f0321dd544b 1-14
+TODOListMVVM/App/RootView.swift
+  h_e90f0321dd544b 1-26
+TODOListMVVM/App/TODOListApp.swift
+  h_e90f0321dd544b 1-26
+TODOListMVVM/App/TODOListAppContainer.swift
+  h_e90f0321dd544b 1-16
+TODOListMVVM/Data/Repository/Services/TaskServiceData.swift
+  h_e90f0321dd544b 1-62
+TODOListMVVM/Data/Repository/TaskRepository.swift
+  h_e90f0321dd544b 1-42
+"TODOListMVVM/Data/SwfitData Models/TaskEntity.swift"
+  h_e90f0321dd544b 1-60
+"TODOListMVVM/Preview Content/Models/MockTask.swift"
+  h_e90f0321dd544b 1-29
+"TODOListMVVM/Preview Content/Preview Assets.xcassets/Contents.json"
+  h_e90f0321dd544b 1-6
+"TODOListMVVM/Preview Content/Services/MockTaskServiceModel.swift"
+  h_e90f0321dd544b 1
+"TODOListMVVM/Preview Content/ViewModels/PreviewViewModel.swift"
+  h_e90f0321dd544b 1-22
+TODOListMVVM/Resources/Assets.xcassets/AccentColor.colorset/Contents.json
+  h_e90f0321dd544b 1-11
+TODOListMVVM/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+  h_e90f0321dd544b 1-35
+TODOListMVVM/Resources/Assets.xcassets/Contents.json
+  h_e90f0321dd544b 1-6
+TODOListMVVM/ViewModels/TODOListViewModel.swift
+  h_e90f0321dd544b 1-74
+TODOListMVVM/Views/Buttons/ContextMenu/DeleteButton.swift
+  h_e90f0321dd544b 1-23
+TODOListMVVM/Views/Buttons/ContextMenu/MarkButton.swift
+  h_e90f0321dd544b 1-21
+TODOListMVVM/Views/Buttons/ContextMenu/ShowTitleFormButton.swift
+  h_e90f0321dd544b 1-22
+TODOListMVVM/Views/Buttons/Form/CreateButton.swift
+  h_e90f0321dd544b 1-30
+TODOListMVVM/Views/Buttons/Form/DismissButton.swift
+  h_e90f0321dd544b 1-15
+TODOListMVVM/Views/Buttons/Form/EditTitleButton.swift
+  h_e90f0321dd544b 1-26
+TODOListMVVM/Views/Buttons/Toolbar/FilterCompletedButton.swift
+  h_e90f0321dd544b 1-16
+TODOListMVVM/Views/Buttons/Toolbar/FilterUncompletedButton.swift
+  h_e90f0321dd544b 1-17
+TODOListMVVM/Views/Buttons/Toolbar/ShowFormButton.swift
+  h_e90f0321dd544b 1-22
+TODOListMVVM/Views/Buttons/Toolbar/ShowListButton.swift
+  h_e90f0321dd544b 1-16
+TODOListMVVM/Views/Components/ButtonView.swift
+  h_e90f0321dd544b 1-21
+TODOListMVVM/Views/Components/LabelButtonView.swift
+  h_e90f0321dd544b 1-21
+TODOListMVVM/Views/Forms/TaskForm.swift
+  h_e90f0321dd544b 1-33
+TODOListMVVM/Views/Forms/TaskFormTitle.swift
+  h_e90f0321dd544b 1-29
+TODOListMVVM/Views/List/TODOListView.swift
+  h_e90f0321dd544b 1-16
+TODOListMVVM/Views/List/TaskRow.swift
+  h_e90f0321dd544b 1-21
+TODOListMVVM/Views/Modifiers/TODOListContextMenu.swift
+  h_e90f0321dd544b 1-48
+TODOListMVVM/Views/Modifiers/TODOListToolbar.swift
+  h_e90f0321dd544b 1-35
+TODOListMVVM/Views/SubViews/DetailView.swift
+  h_e90f0321dd544b 1-42
+TODOListMVVMTests/TODOListMVVMTests.swift
+  h_e90f0321dd544b 1-17
+TODOListMVVMUITests/TODOListMVVMUITests.swift
+  h_e90f0321dd544b 1-43
+TODOListMVVMUITests/TODOListMVVMUITestsLaunchTests.swift
+  h_e90f0321dd544b 1-33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8eae6e119e85bc205fd888ac3c72bc3b16dcac66",
+  "prompts": {},
+  "humans": {
+    "h_e90f0321dd544b": {
+      "author": "001005HS <99410048+001005HS@users.noreply.github.com>"
+    }
+  }
+}
