@@ -12,7 +12,7 @@ on:
         default: '"xenoci-macos-latest"'
       test_timeout:
         description: "unit test step timeout minutes"
-        type: string
+        type: number
         required: false
 
 permissions:
@@ -118,7 +118,7 @@ jobs:
 
       - name: Unit tests (TODOListMVVMTests)
         if: steps.build.outputs.tests == 'yes'
-        timeout-minutes: ${{ fromJSON(inputs.test_timeout || '30') }}
+        timeout-minutes: ${{ inputs.test_timeout || 30 }}
         run: |
           start=$(date +%s)
           trap 'echo "unit test seconds: $(( $(date +%s) - start ))"' EXIT
