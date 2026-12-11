@@ -10,6 +10,10 @@ on:
         description: 'runs-on as JSON, e.g. "xenoci-macos" or ["self-hosted","macos","arm64","xenoci-macos"]'
         required: false
         default: '"xenoci-macos-latest"'
+      test_timeout:
+        description: "unit test step timeout minutes"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -114,6 +118,7 @@ jobs:
 
       - name: Unit tests (TODOListMVVMTests)
         if: steps.build.outputs.tests == 'yes'
+        timeout-minutes: ${{ fromJSON(inputs.test_timeout || '30') }}
         run: |
           start=$(date +%s)
           trap 'echo "unit test seconds: $(( $(date +%s) - start ))"' EXIT
