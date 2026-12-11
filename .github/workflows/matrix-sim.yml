@@ -1,0 +1,154 @@
+name: iOS simulator matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: matrix-sim-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT: TODOListMVVM.xcodeproj
+  SCHEME: TODOListMVVM
+  UNIT_TEST_TARGET: TODOListMVVMTests
+
+jobs:
+  build-test:
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - destination: "platform=iOS Simulator,name=iPhone 18 Pro,OS=27.2"
+            slug: iphone-18-pro-ios-27-2
+          - destination: "platform=iOS Simulator,name=iPhone 18 Pro Max,OS=27.2"
+            slug: iphone-18-pro-max-ios-27-2
+    steps:
+      - name: Print matrix value
+        run: |
+          echo "matrix=${{ matrix.destination }}"
+          echo "matrix slug=${{ matrix.slug }}"
+
+      - uses: actions/checkout@v5
+
+      - name: Runner info
+        run: |
+          echo "runner.name=${{ runner.name }} os=${{ runner.os }} arch=${{ runner.arch }}"
+          date -u +%Y-%m-%dT%H:%M:%SZ
+          sw_vers
+          xcodebuild -version
+          sysctl -n machdep.cpu.brand_string
+          echo "cpu cores: $(sysctl -n hw.ncpu)"
+          echo "memory bytes: $(sysctl -n hw.memsize)"
+          df -h /
+
+      - name: Prepare cache folders
+        run: mkdir -p DerivedData SourcePackages
+
+      - name: Restore DerivedData and SourcePackages
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            DerivedData
+            SourcePackages
+          key: qa-sub-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('TODOListMVVM.xcodeproj/project.pbxproj', '**/Package.resolved') }}
+          restore-keys: |
+            qa-sub-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache result
+        run: |
+          echo "cache-hit=${{ steps.cache.outputs.cache-hit }}"
+          echo "cache-primary-key=${{ steps.cache.outputs.cache-primary-key }}"
+          echo "cache-matched-key=${{ steps.cache.outputs.cache-matched-key }}"
+
+      - name: List schemes and targets
+        run: |
+          start=$(date +%s)
+          trap 'echo "list schemes seconds: $(( $(date +%s) - start ))"' EXIT
+          xcodebuild -list -project "$PROJECT"
+          ls -R "$PROJECT" | head -40
+
+      - name: List simulators
+        run: |
+          echo "matrix=${{ matrix.destination }}"
+          xcrun simctl list devices available
+
+      - name: Build for iOS simulator
+        id: build
+        run: |
+          start=$(date +%s)
+          trap 'echo "build seconds: $(( $(date +%s) - start ))"' EXIT
+          set -o pipefail
+          rm -rf TestResults.xcresult build.log
+          if xcodebuild build-for-testing \
+              -project "$PROJECT" \
+              -scheme "$SCHEME" \
+              -destination "${{ matrix.destination }}" \
+              -derivedDataPath DerivedData \
+              -clonedSourcePackagesDirPath SourcePackages \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee build.log; then
+            echo "tests=yes" >> "$GITHUB_OUTPUT"
+          elif grep -q "not currently configured" build.log; then
+            echo "scheme has no test action, building without tests"
+            echo "tests=no" >> "$GITHUB_OUTPUT"
+            xcodebuild build \
+              -project "$PROJECT" \
+              -scheme "$SCHEME" \
+              -destination "${{ matrix.destination }}" \
+              -derivedDataPath DerivedData \
+              -clonedSourcePackagesDirPath SourcePackages \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee -a build.log
+          else
+            exit 1
+          fi
+
+      - name: Unit tests (TODOListMVVMTests)
+        if: steps.build.outputs.tests == 'yes'
+        timeout-minutes: 30
+        run: |
+          start=$(date +%s)
+          trap 'echo "unit test seconds: $(( $(date +%s) - start ))"' EXIT
+          set -o pipefail
+          xcodebuild test-without-building \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "${{ matrix.destination }}" \
+            -derivedDataPath DerivedData \
+            -only-testing:"$UNIT_TEST_TARGET" \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-results-${{ github.run_id }}-${{ matrix.slug }}
+          path: |
+            TestResults.xcresult
+            DerivedData/Logs/Test
+            build.log
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Save DerivedData and SourcePackages
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            DerivedData
+            SourcePackages
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "matrix: ${{ matrix.destination }}"
+          echo "build outcome: ${{ steps.build.outcome }}"
+          echo "tests in scheme: ${{ steps.build.outputs.tests }}"
+          echo "cache-hit: ${{ steps.cache.outputs.cache-hit }}"
