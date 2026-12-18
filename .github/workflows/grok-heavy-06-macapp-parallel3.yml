@@ -1,0 +1,105 @@
+name: grok-heavy-06-macapp-parallel3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macapp-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS sample app and hold 35s for 3-way overlap
+        run: |
+          set -euo pipefail
+          echo "START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "HOST=$(hostname) ARCH=$(uname -m)"
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          ls -la qa-macapp
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -derivedDataPath "$PWD/dd-macapp" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MACAPP_BUILD_MS=$((t1 - t0))"
+          sleep 25
+          echo "END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  ios-uitest:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run iOS simulator UI test and upload xcresult
+        run: |
+          set -euo pipefail
+          echo "START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if "iPhone" in d.get("name", "") and d.get("isAvailable"):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "SIM_ID=$SIM_ID"
+          rm -rf ui-test.xcresult
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -only-testing:TODOListMVVMUITests \
+            -resultBundlePath ui-test.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_UITEST_MS=$((t1 - t0))"
+          echo "END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Upload UI test xcresult
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-heavy-06-uitest-xcresult-${{ github.run_id }}
+          path: ui-test.xcresult
+          if-no-files-found: warn
+          retention-days: 1
+
+  cache-home-probe:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Prepare non-symlink home cache path
+        run: |
+          set -euo pipefail
+          echo "START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          mkdir -p "$HOME/grok-cache-plain"
+          ls -ld "$HOME/grok-cache-plain"
+      - name: Cache non-symlink home directory
+        id: home-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/grok-cache-plain
+          key: grok-heavy-06-plain-home-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Write payload and hold 35s for 3-way overlap
+        run: |
+          set -euo pipefail
+          echo "HOME_CACHE_HIT=${{ steps.home-cache.outputs.cache-hit }}"
+          if [ -f "$HOME/grok-cache-plain/marker.txt" ]; then
+            echo "MARKER_FOUND=$(cat "$HOME/grok-cache-plain/marker.txt")"
+          else
+            echo "MARKER_FOUND=NONE"
+            dd if=/dev/urandom of="$HOME/grok-cache-plain/blob.bin" bs=1m count=8 status=none
+            echo "run=${GITHUB_RUN_ID} utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOME/grok-cache-plain/marker.txt"
+          fi
+          sleep 35
+          echo "END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
