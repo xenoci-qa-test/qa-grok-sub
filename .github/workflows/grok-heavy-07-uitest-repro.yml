@@ -1,0 +1,62 @@
+name: grok-heavy-07-uitest-repro
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-uitest-isolated:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot simulator and inspect resources
+        run: |
+          set -euo pipefail
+          echo "START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          df -h / /Users/admin/.xenoci-disk || true
+          vm_stat | head -n 12 || true
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if "iPhone" in d.get("name", "") and d.get("isAvailable"):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "SIM_ID=$SIM_ID"
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((t1 - t0))"
+      - name: Run isolated UI test with 60s test timeout
+        run: |
+          set -euo pipefail
+          rm -rf ui-isolated.xcresult
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -only-testing:TODOListMVVMUITests \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -resultBundlePath ui-isolated.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_UITEST_MS=$((t1 - t0))"
+          vm_stat | head -n 12 || true
+      - name: Upload UI test xcresult
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-07-uitest-xcresult-${{ github.run_id }}
+          path: ui-isolated.xcresult
+          if-no-files-found: warn
+          retention-days: 1
