@@ -1,0 +1,92 @@
+name: grok-heavy-02-sim
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-build-test:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Probe Xcode, simulators and sticky DerivedData
+        run: |
+          set -euo pipefail
+          echo "START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "HOST=$(hostname) RUNNER=${RUNNER_NAME:-unknown} HOME=$HOME"
+          xcodebuild -version
+          xcrun simctl list runtimes
+          DD_DIR="$HOME/Library/Caches/grok-heavy-sim-dd"
+          mkdir -p "$DD_DIR"
+          if [ -f "$DD_DIR/last-run.txt" ]; then
+            echo "STICKY_DD=HIT"
+            cat "$DD_DIR/last-run.txt"
+          else
+            echo "STICKY_DD=MISS"
+          fi
+          echo "run=${GITHUB_RUN_ID} attempt=${GITHUB_RUN_ATTEMPT} utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$DD_DIR/last-run.txt"
+
+      - name: Select available iPhone simulator
+        id: pick-sim
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import sys, json
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Selected simulator UDID: $SIM_UDID"
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Build for testing (iOS Simulator)
+        run: |
+          set -euo pipefail
+          DD_DIR="$HOME/Library/Caches/grok-heavy-sim-dd"
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=${{ steps.pick-sim.outputs.udid }}" \
+            -derivedDataPath "$DD_DIR" \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 80
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "BUILD_FOR_TESTING_MS=$((T1-T0))" | tee build-timing.txt
+
+      - name: Test without building (iOS Simulator)
+        run: |
+          set -euo pipefail
+          DD_DIR="$HOME/Library/Caches/grok-heavy-sim-dd"
+          rm -rf test-results.xcresult
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=${{ steps.pick-sim.outputs.udid }}" \
+            -derivedDataPath "$DD_DIR" \
+            -only-testing:TODOListMVVMTests \
+            -resultBundlePath test-results.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 80
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "TEST_WITHOUT_BUILDING_MS=$((T1-T0))" | tee -a build-timing.txt
+          echo "END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a build-timing.txt
+
+      - name: Upload xcresult and timing artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grok-heavy-02-sim-results-${{ github.run_id }}
+          path: |
+            build-timing.txt
+            test-results.xcresult
+          if-no-files-found: warn
