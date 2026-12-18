@@ -1,0 +1,67 @@
+name: grok-heavy-04-parallel3-cancel
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: grok-heavy-04-cancel-group
+  cancel-in-progress: true
+
+jobs:
+  slot-1-swift:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Parallel slot 1 - Swift build and disk probe
+        run: |
+          set -euo pipefail
+          echo "SLOT=1 START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "HOST=$(hostname) RUNNER=${RUNNER_NAME:-unknown}"
+          mkdir -p s1/Sources/S1
+          cat <<'EOF' > s1/Package.swift
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "S1",
+              platforms: [.macOS(.v13)],
+              targets: [.executableTarget(name: "S1")]
+          )
+          EOF
+          cat <<'EOF' > s1/Sources/S1/main.swift
+          var sum: UInt64 = 0
+          for i in 1...500000 { sum &+= UInt64(i * i) }
+          print("slot1_sum=\(sum)")
+          EOF
+          cd s1 && swift run -c release
+          echo "SLOT=1 END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  slot-2-io:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Parallel slot 2 - 64MB compress and verify
+        run: |
+          set -euo pipefail
+          echo "SLOT=2 START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "HOST=$(hostname) RUNNER=${RUNNER_NAME:-unknown}"
+          dd if=/dev/urandom of=blob.bin bs=1048576 count=64 2>/dev/null
+          H1=$(shasum -a 256 blob.bin | awk '{print $1}')
+          gzip -1 -c blob.bin > blob.bin.gz
+          gunzip -c blob.bin.gz > blob2.bin
+          H2=$(shasum -a 256 blob2.bin | awk '{print $1}')
+          test "$H1" = "$H2"
+          echo "SLOT=2 SHA_MATCH=$H1 END_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  slot-3-cancel-target:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 1
+    steps:
+      - name: Parallel slot 3 - long step cancelled at 60s timeout
+        run: |
+          set -euo pipefail
+          echo "SLOT=3 START_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "HOST=$(hostname) RUNNER=${RUNNER_NAME:-unknown}"
+          for i in $(seq 1 24); do
+            echo "SLOT=3 TICK=$i UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            sleep 5
+          done
