@@ -1,0 +1,119 @@
+name: grok-heavy-192-ios-statusbar-and-macos-productbuild
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-statusbar-and-unit-test:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 override status bar capture screenshot and run unit test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h192-ios-out
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; sims=[x for rt,arr in d.items() if "iOS" in rt for x in arr if x.get("isAvailable") and x.get("name")=="iPhone 17"]; print(sims[0]["udid"] if sims else "")')
+          test -n "$SIM_UDID"
+          printf '%s\n' "SIM_UDID=$SIM_UDID"
+
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((TB1 - TB0))"
+
+          xcrun simctl status_bar "$SIM_UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --wifiBars 3
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/h192-ios-out/statusbar.png
+          xcrun simctl status_bar "$SIM_UDID" clear
+          SB_SHOT_BYTES=$(stat -f %z /tmp/h192-ios-out/statusbar.png)
+          printf '%s\n' "SB_SHOT_BYTES=$SB_SHOT_BYTES"
+          test "$SB_SHOT_BYTES" -gt 10000
+
+          TT0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/h192-ios-out/h192-sb.xcresult \
+            -quiet
+          TT1=$(date +%s)
+          printf '%s\n' "IOS_UNIT_SEC=$((TT1 - TT0))"
+
+          xcrun xcresulttool get test-results summary --path /tmp/h192-ios-out/h192-sb.xcresult > /tmp/h192-ios-out/summary.json
+          python3 -c 'import json; d=json.load(open("/tmp/h192-ios-out/summary.json")); print("IOS_PASSED=" + str(d.get("passedTests")) + " IOS_FAILED=" + str(d.get("failedTests")))'
+          printf '%s\n' "HEAVY_192_IOS_OK=YES"
+
+      - name: Upload iOS statusbar screenshot and xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h192-ios-sb-xcresult
+          path: /tmp/h192-ios-out
+          retention-days: 1
+
+  macos-archive-pkgbuild-and-productbuild:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample build component and distribution pkg and verify SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h192-mac
+          mkdir -p /tmp/h192-mac/payload
+
+          TA0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath /tmp/h192-mac/MacSample.xcarchive \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          TA1=$(date +%s)
+
+          APP_SRC=/tmp/h192-mac/MacSample.xcarchive/Products/Applications/MacSample.app
+          ORIG_SHA=$(shasum -a 256 "$APP_SRC/Contents/MacOS/MacSample" | awk '{print $1}')
+
+          pkgbuild \
+            --component "$APP_SRC" \
+            --install-location /Applications \
+            --identifier dev.example.MacSample \
+            --version 1.0.0 \
+            /tmp/h192-mac/MacSample-comp.pkg
+
+          productbuild \
+            --package /tmp/h192-mac/MacSample-comp.pkg \
+            /tmp/h192-mac/MacSample-dist.pkg
+
+          pkgutil --expand-full /tmp/h192-mac/MacSample-dist.pkg /tmp/h192-mac/expanded
+          EXP_BIN=$(find /tmp/h192-mac/expanded -name MacSample -type f | awk 'NR==1{print}')
+          test -f "$EXP_BIN"
+          EXP_SHA=$(shasum -a 256 "$EXP_BIN" | awk '{print $1}')
+
+          COMP_BYTES=$(stat -f %z /tmp/h192-mac/MacSample-comp.pkg)
+          DIST_BYTES=$(stat -f %z /tmp/h192-mac/MacSample-dist.pkg)
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((TA1 - TA0))"
+          printf '%s\n' "COMP_BYTES=$COMP_BYTES DIST_BYTES=$DIST_BYTES"
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "EXP_SHA=$EXP_SHA"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf '%s\n' "DIST_PKG_SHA_MATCH=YES"
+          printf '%s\n' "HEAVY_192_MAC_OK=YES"
+
+      - name: Upload macOS distribution pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h192-macos-dist-pkg
+          path: /tmp/h192-mac/MacSample-dist.pkg
+          retention-days: 1
