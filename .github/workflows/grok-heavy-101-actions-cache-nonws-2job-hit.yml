@@ -1,0 +1,55 @@
+name: grok-heavy-101-actions-cache-nonws-2job-hit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  save-nonws-cache:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Restore or miss cache outside workspace
+        id: cache-save
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/qa101-cache
+          key: heavy-101-nonws-${{ github.run_id }}
+
+      - name: Populate non-workspace cache directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Library/Caches/qa101-cache"
+          printf 'qa101-payload-%s\n' "$GITHUB_RUN_ID" > "$HOME/Library/Caches/qa101-cache/token.txt"
+          dd if=/dev/zero of="$HOME/Library/Caches/qa101-cache/blob.bin" bs=1048576 count=4 status=none
+          SHA=$(shasum -a 256 "$HOME/Library/Caches/qa101-cache/token.txt" | awk '{print $1}')
+          echo "SAVED_TOKEN_SHA=$SHA"
+          echo "JOB1_CACHE_HIT=${{ steps.cache-save.outputs.cache-hit }}"
+
+  restore-nonws-cache:
+    runs-on: xenobox-macos-latest
+    needs: save-nonws-cache
+    timeout-minutes: 10
+    steps:
+      - name: Restore non-workspace cache in second job
+        id: cache-restore
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/qa101-cache
+          key: heavy-101-nonws-${{ github.run_id }}
+
+      - name: Verify cache hit and payload integrity
+        run: |
+          set -euo pipefail
+          HIT="${{ steps.cache-restore.outputs.cache-hit }}"
+          echo "JOB2_CACHE_HIT=$HIT"
+          test "$HIT" = "true"
+          test -f "$HOME/Library/Caches/qa101-cache/token.txt"
+          test -f "$HOME/Library/Caches/qa101-cache/blob.bin"
+          GOT=$(cat "$HOME/Library/Caches/qa101-cache/token.txt")
+          EXP="qa101-payload-${GITHUB_RUN_ID}"
+          echo "RESTORED_TOKEN=$GOT"
+          test "$GOT" = "$EXP"
+          BLOB_BYTES=$(wc -c < "$HOME/Library/Caches/qa101-cache/blob.bin" | tr -d ' ')
+          echo "RESTORED_BLOB_BYTES=$BLOB_BYTES"
+          test "$BLOB_BYTES" -eq 4194304
+          echo "NONWS_CACHE_2JOB_HIT_OK=YES"
