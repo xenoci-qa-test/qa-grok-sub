@@ -1,0 +1,103 @@
+name: grok-heavy-184-ios-sim-lifecycle-uitest-and-macos-sanitizers
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-install-launch-and-uitest:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build install launch screenshot terminate and run UI tests
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h184_dd /tmp/h184_ui.xcresult /tmp/h184_app.png
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; c=[x["udid"] for r,xs in d.items() if "iOS" in r for x in xs if x["name"]=="iPhone 17"]; print(c[0] if c else "")')
+          test -n "$UDID"
+          printf '%s\n' "SIM_UDID=$UDID"
+          T0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h184_dd \
+            -quiet
+          T1=$(date +%s)
+          printf '%s\n' "IOS_BFT_SEC=$((T1 - T0))"
+          APP_PATH=$(find /tmp/h184_dd/Build/Products -name 'TODOListMVVM.app' -type d | awk 'NR==1{print}')
+          XCTESTRUN=$(find /tmp/h184_dd/Build/Products -maxdepth 2 -name '*.xctestrun' | awk 'NR==1{print}')
+          test -n "$APP_PATH"
+          test -n "$XCTESTRUN"
+          T2=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T3=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T3 - T2))"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          LAUNCH_OUT=$(xcrun simctl launch "$UDID" com.example.TODOListMVVM)
+          printf '%s\n' "LAUNCH_OUT=$LAUNCH_OUT"
+          sleep 2
+          xcrun simctl io "$UDID" screenshot /tmp/h184_app.png
+          RUN_SHOT_BYTES=$(stat -f%z /tmp/h184_app.png)
+          printf '%s\n' "RUN_SHOT_BYTES=$RUN_SHOT_BYTES"
+          test "$RUN_SHOT_BYTES" -gt 10000
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+          T4=$(date +%s)
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            -only-testing:TODOListMVVMUITests \
+            -resultBundlePath /tmp/h184_ui.xcresult \
+            -quiet
+          T5=$(date +%s)
+          printf '%s\n' "IOS_UITEST_SEC=$((T5 - T4))"
+          SUMMARY=$(xcrun xcresulttool get test-results summary --path /tmp/h184_ui.xcresult | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s.get("passedTests",-1); f=s.get("failedTests",-1); print("IOS_PASSED=" + str(p) + " IOS_FAILED=" + str(f)); sys.exit(0 if (p>=3 and f==0) else 1)')
+          printf '%s\n' "$SUMMARY"
+          printf '%s\n' "HEAVY_184_IOS_OK=YES"
+
+      - name: Upload iOS UI xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h184-ios-ui-xcresult
+          path: /tmp/h184_ui.xcresult
+
+  macos-asan-ubsan-build-and-otool-audit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample with ASan and UBSan and audit otool dylibs
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h184_mac_dd
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -derivedDataPath /tmp/h184_mac_dd \
+            -enableAddressSanitizer YES \
+            -enableUndefinedBehaviorSanitizer YES \
+            -quiet
+          T1=$(date +%s)
+          printf '%s\n' "MAC_SAN_BUILD_SEC=$((T1 - T0))"
+          APP_PATH="/tmp/h184_mac_dd/Build/Products/Debug/MacSample.app"
+          MAC_BIN="$APP_PATH/Contents/MacOS/MacSample"
+          test -x "$MAC_BIN"
+          codesign --verify --deep --strict "$APP_PATH"
+          ARCH_INFO=$(lipo -archs "$MAC_BIN")
+          printf '%s\n' "MAC_BIN_ARCHS=$ARCH_INFO"
+          otool -L "$MAC_BIN"
+          if otool -L "$MAC_BIN" | grep -q 'asan_osx_dynamic'; then
+            printf '%s\n' "ASAN_DYLIB_LINKED=YES"
+          else
+            printf '%s\n' "ASAN_DYLIB_LINKED=NO"
+            exit 1
+          fi
+          printf '%s\n' "HEAVY_184_MAC_SAN_OK=YES"
