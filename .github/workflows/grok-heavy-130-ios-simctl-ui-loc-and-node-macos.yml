@@ -1,0 +1,120 @@
+name: grok-heavy-130-ios-simctl-ui-loc-and-node-macos
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-ui-location-and-logs:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build install verify simctl location appearance and log show
+        run: |
+          set -eu
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+
+          DERIVED="/tmp/heavy130_ios_dd"
+          rm -rf "$DERIVED"
+
+          B0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -configuration Debug \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy130_build.log 2>&1
+          B1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((B1 - B0))"
+
+          APP="$DERIVED/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP"
+
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            (.devices | to_entries | map(select(.key | contains("iOS-27-2"))) | .[0].value // [])
+            + (.devices | to_entries | map(select(.key | contains("iOS"))) | map(.value[]) )
+            | map(select(.name | startswith("iPhone"))) | .[0].udid // empty
+          ')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl location "$UDID" set 37.3861,-122.0839
+          xcrun simctl location "$UDID" clear
+          echo "SIMCTL_LOCATION_OK=YES"
+
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl ui "$UDID" appearance light
+          echo "SIMCTL_APPEARANCE_OK=YES"
+
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM >/tmp/heavy130_launch.log 2>&1
+          sleep 1
+          LOG_LINES=$(xcrun simctl spawn "$UDID" log show --last 10s --style compact 2>/dev/null | wc -l | tr -d ' ')
+          echo "SIMCTL_LOG_LINES=$LOG_LINES"
+          test "$LOG_LINES" -gt 0
+
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$UDID" || true
+          ORPHAN_IBTOOLD=$(pgrep ibtoold 2>/dev/null | wc -l | tr -d ' ')
+          echo "ORPHAN_IBTOOLD=$ORPHAN_IBTOOLD"
+          echo "HEAVY_130_SIMCTL_UI_LOC_OK=YES"
+
+  macos-node24-workers-and-buildsettings:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Node worker threads fetch and xcodebuild showBuildSettings json
+        run: |
+          set -eu
+          echo "NODE_VERSION=$(node -v)"
+          node -e '
+          const { Worker } = require("worker_threads");
+          const code = "const { parentPort, workerData } = require(\"worker_threads\"); parentPort.postMessage(workerData * 10);";
+          Promise.all([1, 2, 3, 4].map((n) => new Promise((res, rej) => {
+            const w = new Worker(code, { eval: true, workerData: n });
+            w.on("message", res);
+            w.on("error", rej);
+          }))).then(async (vals) => {
+            const total = vals.reduce((a, b) => a + b, 0);
+            console.log("NODE_WORKERS_SUM=" + total);
+            if (total !== 100) process.exit(1);
+            const r = await fetch("https://api.github.com/zen");
+            console.log("NODE_FETCH_STATUS=" + r.status);
+            if (r.status !== 200) process.exit(1);
+          });
+          '
+
+          BS_JSON="/tmp/heavy130_bs.json"
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -showBuildSettings -json > "$BS_JSON"
+          BS_BID=$(jq -r '.[0].buildSettings.PRODUCT_BUNDLE_IDENTIFIER' "$BS_JSON")
+          echo "BS_BUNDLE_ID=$BS_BID"
+          test "$BS_BID" = "dev.example.MacSample"
+
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/heavy130_mac_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy130_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_RELEASE_SEC=$((M1 - M0))"
+
+          echo "heavy-130 Node workers and MacSample showBuildSettings OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_130_NODE_MACOS_OK=YES"
