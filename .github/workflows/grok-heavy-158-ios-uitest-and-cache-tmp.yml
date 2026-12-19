@@ -1,0 +1,63 @@
+name: grok-heavy-158-ios-uitest-and-cache-tmp
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-cache-tmp-and-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore or save tmp cache with actions cache v4
+        id: tmp-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/h158_cache
+          key: h158-tmp-cache-${{ github.run_id }}
+      - name: Populate tmp cache and build MacSample
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h158_cache
+          dd if=/dev/urandom of=/tmp/h158_cache/payload.bin bs=1048576 count=4 2>/dev/null
+          shasum -a 256 /tmp/h158_cache/payload.bin
+          T0=$(date +%s)
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Debug -derivedDataPath /tmp/h158_mac_dd CODE_SIGNING_ALLOWED=NO build > /tmp/h158_mac.log 2>&1
+          T1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((T1 - T0))"
+          echo "HEAVY_158_CACHE_TMP_OK=YES"
+
+  ios-uitest-and-xcresult-artifact:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 and run TODOListMVVMUITests
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17") | .udid' | sed -n '1p')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T1 - T0))"
+          rm -rf /tmp/h158_ui.xcresult /tmp/h158_ui_xcresult.zip
+          T2=$(date +%s)
+          xcodebuild -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -sdk iphonesimulator -destination "id=$SIM_UDID" -only-testing:TODOListMVVMUITests -parallel-testing-enabled NO -resultBundlePath /tmp/h158_ui.xcresult test > /tmp/h158_ui.log 2>&1
+          T3=$(date +%s)
+          echo "IOS_UITEST_SEC=$((T3 - T2))"
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h158_ui.xcresult)
+          echo "$SUMMARY_JSON" | jq -r '"XCRESULT_RESULT=" + .result + " PASSED=" + (.passedTests|tostring) + " FAILED=" + (.failedTests|tostring)'
+          test "$(echo "$SUMMARY_JSON" | jq -r '.result')" = "Passed"
+          ditto -c -k --keepParent /tmp/h158_ui.xcresult /tmp/h158_ui_xcresult.zip
+          echo "XCRESULT_ZIP_BYTES=$(stat -f%z /tmp/h158_ui_xcresult.zip)"
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_158_UITEST_OK=YES"
+      - name: Upload UITest xcresult zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h158-ui-xcresult
+          path: /tmp/h158_ui_xcresult.zip
+          retention-days: 1
