@@ -1,0 +1,92 @@
+name: grok-heavy-67-ios-test-without-building-macos-dsym
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-twb-and-macos-dsym:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build for testing and run test-without-building with parallel testing disabled
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ios=[(k,v) for k,v in d.items() if 'iOS' in k]; ios.sort(reverse=True); picks=[x['udid'] for _,v in ios for x in v if 'iPhone' in x.get('name','') and x.get('isAvailable')]; print(picks[0] if picks else '')")
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+
+          TB0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "SIM_PREBOOT_MS=$((TB1 - TB0))"
+
+          DD="$PWD/dd-twb"
+          rm -rf "$DD"
+
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "BUILD_FOR_TESTING_MS=$((T1 - T0))"
+
+          T2=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMTests \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$DD" \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "TEST_WITHOUT_BUILDING_MS=$((T3 - T2))"
+          echo "IOS_TWB_OK=YES"
+
+          xcrun simctl shutdown "$SIM_UDID" 2>/dev/null || true
+          rm -rf "$DD"
+
+      - name: Build macOS app with dSYM and verify dwarfdump and otool
+        run: |
+          set -euo pipefail
+          DD="$PWD/dd-mac-dsym"
+          rm -rf "$DD"
+
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -destination "platform=macOS" \
+            -derivedDataPath "$DD" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "MACOS_DSYM_BUILD_MS=$((T1 - T0))"
+
+          APP_BIN=$(find "$DD/Build/Products/Debug" -maxdepth 4 -path "*.app/Contents/MacOS/*" -type f | head -n 1)
+          DSYM_DIR=$(find "$DD/Build/Products/Debug" -maxdepth 3 -name "*.dSYM" -type d | head -n 1)
+          echo "APP_BIN=$APP_BIN"
+          echo "DSYM_DIR=$DSYM_DIR"
+          test -n "$APP_BIN"
+          test -n "$DSYM_DIR"
+
+          APP_UUID=$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}' | head -n 1)
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_DIR" | awk '{print $2}' | head -n 1)
+          echo "APP_UUID=$APP_UUID"
+          echo "DSYM_UUID=$DSYM_UUID"
+          if [ "$APP_UUID" = "$DSYM_UUID" ] && [ -n "$APP_UUID" ]; then
+            echo "DSYM_UUID_MATCH=YES"
+          else
+            echo "DSYM_UUID_MATCH=NO"
+            exit 1
+          fi
+          otool -L "$APP_BIN" | head -n 10
+          rm -rf "$DD"
