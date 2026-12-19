@@ -1,0 +1,102 @@
+name: grok-heavy-43-macapp-universal-resources
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macapp-universal-resources:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Universal macOS app (arm64 + x86_64) and verify Hardened Runtime codesign
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa43-dd \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build | tail -n 30
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MACAPP_UNIVERSAL_BUILD_MS=$((T1 - T0))"
+
+          APP_PATH="/tmp/qa43-dd/Build/Products/Release/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          test -x "$BIN_PATH"
+          LIPO_OUT="$(lipo -info "$BIN_PATH")"
+          echo "LIPO_INFO=$LIPO_OUT"
+          echo "$LIPO_OUT" | grep -q "arm64"
+          echo "$LIPO_OUT" | grep -q "x86_64"
+
+          cat <<'EOF' > /tmp/qa43-entitlements.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.app-sandbox</key>
+            <true/>
+            <key>com.apple.security.network.client</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint /tmp/qa43-entitlements.plist
+
+          codesign --force --deep --sign - --options runtime --entitlements /tmp/qa43-entitlements.plist "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH" 2>&1 | grep -q "com.apple.security.app-sandbox"
+          echo "MACAPP_HARDENED_SIGN_OK=YES"
+
+      - name: Compile Asset Catalog (actool), plist binary conversion, and check Xcode 27 extra tools
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qa43-assets/Test.xcassets/AccentColor.colorset /tmp/qa43-assets/out
+          cat <<'EOF' > /tmp/qa43-assets/Test.xcassets/Contents.json
+          {"info":{"author":"xcode","version":1}}
+          EOF
+          cat <<'EOF' > /tmp/qa43-assets/Test.xcassets/AccentColor.colorset/Contents.json
+          {
+            "colors": [
+              {
+                "color": {
+                  "color-space": "srgb",
+                  "components": {"alpha": "1.000", "blue": "0.900", "green": "0.400", "red": "0.100"}
+                },
+                "idiom": "universal"
+              }
+            ],
+            "info": {"author": "xcode", "version": 1}
+          }
+          EOF
+
+          xcrun actool /tmp/qa43-assets/Test.xcassets \
+            --compile /tmp/qa43-assets/out \
+            --platform iphoneos \
+            --minimum-deployment-target 17.0 \
+            --output-partial-info-plist /tmp/qa43-assets/out/partial.plist \
+            --compress-pngs
+          test -s /tmp/qa43-assets/out/Assets.car
+          CAR_SIZE=$(stat -f%z /tmp/qa43-assets/out/Assets.car)
+          echo "ACTOOL_ASSETS_CAR_BYTES=$CAR_SIZE"
+
+          cp /tmp/qa43-entitlements.plist /tmp/qa43-bin.plist
+          plutil -convert binary1 /tmp/qa43-bin.plist
+          plutil -lint /tmp/qa43-bin.plist
+          plutil -convert json -o /tmp/qa43-bin.json /tmp/qa43-bin.plist
+          cat /tmp/qa43-bin.json
+          echo ""
+          echo "PLUTIL_ROUNDTRIP_OK=YES"
+
+          for tool in swift-format docc xcstringstool ibtool metal; do
+            if xcrun --find "$tool" >/dev/null 2>&1; then
+              echo "XCRUN_TOOL_${tool}=FOUND:$(xcrun --find "$tool")"
+            else
+              echo "XCRUN_TOOL_${tool}=MISSING"
+            fi
+          done
