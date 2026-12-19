@@ -1,0 +1,120 @@
+name: grok-heavy-196-ios-xc266-unit-and-macos-xcconfig-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xcode266-unit-and-cov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26.6 if present boot iPhone 17 and run coverage unit test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h196-ios-out
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+            printf '%s\n' "USED_XCODE_266=YES"
+          else
+            printf '%s\n' "USED_XCODE_266=NO"
+          fi
+          xcodebuild -version
+
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; sims=[x for rt,arr in d.items() if "iOS" in rt for x in arr if x.get("isAvailable") and x.get("name")=="iPhone 17"]; print(sims[0]["udid"] if sims else "")')
+          test -n "$SIM_UDID"
+          printf '%s\n' "SIM_UDID=$SIM_UDID"
+
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((TB1 - TB0))"
+
+          TT0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -only-testing:TODOListMVVMTests \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/h196-ios-out/h196-xc266.xcresult \
+            -quiet
+          TT1=$(date +%s)
+          printf '%s\n' "IOS_COV_TEST_SEC=$((TT1 - TT0))"
+
+          xcrun xcresulttool get test-results summary --path /tmp/h196-ios-out/h196-xc266.xcresult > /tmp/h196-ios-out/summary.json
+          python3 -c 'import json; d=json.load(open("/tmp/h196-ios-out/summary.json")); print("IOS_PASSED=" + str(d.get("passedTests")) + " IOS_FAILED=" + str(d.get("failedTests")))'
+          xcrun xccov view --report --json /tmp/h196-ios-out/h196-xc266.xcresult > /tmp/h196-ios-out/cov.json
+          python3 -c 'import json; d=json.load(open("/tmp/h196-ios-out/cov.json")); print("IOS_LINE_COV_PCT=" + str(round(d.get("lineCoverage", 0)*100, 2)))'
+          printf '%s\n' "HEAVY_196_IOS_OK=YES"
+
+      - name: Upload iOS xc266 xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h196-ios-xc266-xcresult
+          path: /tmp/h196-ios-out/h196-xc266.xcresult
+          retention-days: 1
+
+  macos-xcconfig-build-and-dmg-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample with xcconfig package DMG and verify mounted binary SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h196-mac /tmp/h196-mnt
+          mkdir -p /tmp/h196-mac/stage /tmp/h196-mnt
+          printf '%s\n' \
+            'MARKETING_VERSION = 2.6.0' \
+            'CURRENT_PROJECT_VERSION = 196' > /tmp/h196-mac/override.xcconfig
+
+          TB0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -xcconfig /tmp/h196-mac/override.xcconfig \
+            -derivedDataPath /tmp/h196-mac/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          TB1=$(date +%s)
+
+          APP_DIR=/tmp/h196-mac/dd/Build/Products/Release/MacSample.app
+          PLIST="$APP_DIR/Contents/Info.plist"
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+          BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST")
+          printf '%s\n' "MAC_BUILD_SEC=$((TB1 - TB0))"
+          printf '%s\n' "SHORT_VER=$SHORT_VER BUILD_VER=$BUILD_VER"
+          test "$SHORT_VER" = "2.6.0"
+          test "$BUILD_VER" = "196"
+
+          ORIG_SHA=$(shasum -a 256 "$APP_DIR/Contents/MacOS/MacSample" | awk '{print $1}')
+          cp -R "$APP_DIR" /tmp/h196-mac/stage/
+          hdiutil create -volname "MacSample196" -srcfolder /tmp/h196-mac/stage -ov -format UDZO /tmp/h196-mac/MacSample196.dmg
+          hdiutil verify /tmp/h196-mac/MacSample196.dmg
+          hdiutil attach /tmp/h196-mac/MacSample196.dmg -mountpoint /tmp/h196-mnt -nobrowse -readonly
+          MNT_SHA=$(shasum -a 256 /tmp/h196-mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h196-mnt
+
+          DMG_BYTES=$(stat -f %z /tmp/h196-mac/MacSample196.dmg)
+          printf '%s\n' "DMG_BYTES=$DMG_BYTES"
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "MNT_SHA=$MNT_SHA"
+          test "$ORIG_SHA" = "$MNT_SHA"
+          printf '%s\n' "HEAVY_196_MAC_OK=YES"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h196-macos-dmg
+          path: /tmp/h196-mac/MacSample196.dmg
+          retention-days: 1
