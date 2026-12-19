@@ -1,0 +1,110 @@
+name: grok-heavy-194-ios-container-uitest-and-macos-plist
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-app-container-and-uitest:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 inspect app containers and run UI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h194-ios-out
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; sims=[x for rt,arr in d.items() if "iOS" in rt for x in arr if x.get("isAvailable") and x.get("name")=="iPhone 17"]; print(sims[0]["udid"] if sims else "")')
+          test -n "$SIM_UDID"
+          printf '%s\n' "SIM_UDID=$SIM_UDID"
+
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((TB1 - TB0))"
+
+          TBFT0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h194-dd \
+            -quiet
+          TBFT1=$(date +%s)
+          printf '%s\n' "IOS_BFT_SEC=$((TBFT1 - TBFT0))"
+
+          APP_PATH=$(find /tmp/h194-dd/Build/Products -maxdepth 3 -name 'TODOListMVVM.app' -type d | awk 'NR==1{print}')
+          test -d "$APP_PATH"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          sleep 1
+          xcrun simctl terminate "$SIM_UDID" com.example.TODOListMVVM || true
+
+          APP_CONT=$(xcrun simctl get_app_container "$SIM_UDID" com.example.TODOListMVVM app)
+          DATA_CONT=$(xcrun simctl get_app_container "$SIM_UDID" com.example.TODOListMVVM data)
+          test -d "$APP_CONT"
+          test -d "$DATA_CONT"
+          printf '%s\n' "h194-container-ok" > "$DATA_CONT/Documents/h194.txt"
+          CONT_VAL=$(cat "$DATA_CONT/Documents/h194.txt")
+          test "$CONT_VAL" = "h194-container-ok"
+          printf '%s\n' "APP_CONT_OK=YES DATA_CONT_OK=YES"
+
+          TT0=$(date +%s)
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h194-dd \
+            -only-testing:TODOListMVVMUITests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/h194-ios-out/h194-ui.xcresult \
+            -quiet
+          TT1=$(date +%s)
+          printf '%s\n' "IOS_UITEST_SEC=$((TT1 - TT0))"
+
+          xcrun xcresulttool get test-results summary --path /tmp/h194-ios-out/h194-ui.xcresult > /tmp/h194-ios-out/summary.json
+          python3 -c 'import json; d=json.load(open("/tmp/h194-ios-out/summary.json")); print("IOS_PASSED=" + str(d.get("passedTests")) + " IOS_FAILED=" + str(d.get("failedTests")))'
+          printf '%s\n' "HEAVY_194_IOS_OK=YES"
+
+      - name: Upload iOS UI test xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h194-ios-ui-xcresult
+          path: /tmp/h194-ios-out/h194-ui.xcresult
+          retention-days: 1
+
+  macos-clean-build-plistbuddy-and-swiftlint:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run clean build inspect Info.plist with PlistBuddy and run swiftlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          TB0=$(date +%s)
+          xcodebuild clean build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h194-mac-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          TB1=$(date +%s)
+
+          PLIST=/tmp/h194-mac-dd/Build/Products/Release/MacSample.app/Contents/Info.plist
+          test -f "$PLIST"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+          LINT_LINES=$(swiftlint lint --path qa-macapp --quiet 2>&1 | wc -l | tr -d ' ' || true)
+
+          printf '%s\n' "MAC_CLEAN_BUILD_SEC=$((TB1 - TB0))"
+          printf '%s\n' "BUNDLE_ID=$BUNDLE_ID SHORT_VER=$SHORT_VER"
+          printf '%s\n' "SWIFTLINT_LINES=$LINT_LINES"
+          test "$BUNDLE_ID" = "dev.example.MacSample"
+          printf '%s\n' "HEAVY_194_MAC_OK=YES"
