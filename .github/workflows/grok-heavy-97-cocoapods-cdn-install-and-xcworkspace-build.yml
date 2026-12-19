@@ -1,0 +1,36 @@
+name: grok-heavy-97-cocoapods-cdn-install-and-xcworkspace-build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  cocoapods-cdn-e2e:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Generate iOS app install CocoaPods from CDN and build xcworkspace
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa97-pods /tmp/qa97-dd
+          mkdir -p /tmp/qa97-pods/Sources
+          printf 'import SwiftUI\nimport SwiftyJSON\n\n@main\nstruct QA97App: App {\n    var body: some Scene {\n        WindowGroup {\n            Text(Self.sample())\n        }\n    }\n    static func sample() -> String {\n        let j = JSON(["ok": true])\n        return j["ok"].boolValue ? "OK" : "NO"\n    }\n}\n' > /tmp/qa97-pods/Sources/QA97App.swift
+          printf 'name: QA97App\noptions:\n  bundleIdPrefix: com.xenoci.qa97\ntargets:\n  QA97App:\n    type: application\n    platform: iOS\n    deploymentTarget: "16.0"\n    sources: [Sources]\n    settings:\n      base:\n        GENERATE_INFOPLIST_FILE: YES\n' > /tmp/qa97-pods/project.yml
+          (cd /tmp/qa97-pods && xcodegen generate)
+          printf "source 'https://cdn.cocoapods.org/'\nplatform :ios, '16.0'\nuse_frameworks!\n\ntarget 'QA97App' do\n  pod 'SwiftyJSON'\nend\n" > /tmp/qa97-pods/Podfile
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          (cd /tmp/qa97-pods && pod install --no-ansi)
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "POD_INSTALL_MS=$((T1 - T0))"
+          test -d /tmp/qa97-pods/QA97App.xcworkspace
+          test -f /tmp/qa97-pods/Podfile.lock
+          grep -E "SwiftyJSON" /tmp/qa97-pods/Podfile.lock || true
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -workspace /tmp/qa97-pods/QA97App.xcworkspace \
+            -scheme QA97App \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath /tmp/qa97-dd \
+            CODE_SIGNING_ALLOWED=NO | xcbeautify
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "WORKSPACE_BUILD_MS=$((T3 - T2))"
+          echo "COCOAPODS_E2E_OK=YES"
