@@ -1,0 +1,99 @@
+name: grok-heavy-142-ios-uitest-and-xcframework
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-uitest-and-xcresult-artifact:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preboot iPhone simulator and run UI tests
+        run: |
+          set -eu
+          UDID=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | last | .udid')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID" -a "$UDID" != "null"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          rm -rf /tmp/heavy142_ui.xcresult /tmp/heavy142_dd
+          T0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$UDID" \
+            -only-testing:TODOListMVVMUITests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath /tmp/heavy142_dd \
+            -resultBundlePath /tmp/heavy142_ui.xcresult \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy142_uitest.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_UITEST_SEC=$((T1 - T0))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/heavy142_ui.xcresult)
+          echo "XCRESULT_RESULT=$(echo "$SUMMARY_JSON" | jq -r '.result')"
+          echo "XCRESULT_PASSED=$(echo "$SUMMARY_JSON" | jq -r '.passedTests')"
+          echo "XCRESULT_FAILED=$(echo "$SUMMARY_JSON" | jq -r '.failedTests')"
+
+          xcrun simctl shutdown "$UDID" 2>/dev/null || true
+          ORPHANS=$(pgrep -x ibtoold | wc -l | tr -d ' ' || true)
+          echo "ORPHAN_IBTOOLD=$ORPHANS"
+          pkill -x ibtoold 2>/dev/null || true
+          echo "HEAVY_142_IOS_UITEST_OK=YES"
+
+      - name: Upload UI test xcresult bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-142-uitest-xcresult
+          path: /tmp/heavy142_ui.xcresult
+          retention-days: 1
+
+  macos-and-iossim-xcframework-create:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-platform slices and create XCFramework
+        run: |
+          set -eu
+          rm -rf /tmp/h142_lib
+          mkdir -p /tmp/h142_lib/include
+          printf 'int h142_add(int a, int b);\n' > /tmp/h142_lib/include/h142.h
+          printf '#include "h142.h"\nint h142_add(int a, int b) { return a + b; }\n' > /tmp/h142_lib/h142.c
+
+          MAC_SDK=$(xcrun --sdk macosx --show-sdk-path)
+          SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+
+          clang -c /tmp/h142_lib/h142.c -target arm64-apple-macos14.0 -isysroot "$MAC_SDK" -o /tmp/h142_lib/mac_arm64.o
+          clang -c /tmp/h142_lib/h142.c -target x86_64-apple-macos14.0 -isysroot "$MAC_SDK" -o /tmp/h142_lib/mac_x86_64.o
+          ar rcs /tmp/h142_lib/libh142_mac_arm64.a /tmp/h142_lib/mac_arm64.o
+          ar rcs /tmp/h142_lib/libh142_mac_x86_64.a /tmp/h142_lib/mac_x86_64.o
+          lipo -create /tmp/h142_lib/libh142_mac_arm64.a /tmp/h142_lib/libh142_mac_x86_64.a -output /tmp/h142_lib/libh142_mac.a
+
+          clang -c /tmp/h142_lib/h142.c -target arm64-apple-ios17.0-simulator -isysroot "$SIM_SDK" -o /tmp/h142_lib/sim_arm64.o
+          ar rcs /tmp/h142_lib/libh142_sim.a /tmp/h142_lib/sim_arm64.o
+
+          X0=$(date +%s)
+          xcodebuild -create-xcframework \
+            -library /tmp/h142_lib/libh142_mac.a -headers /tmp/h142_lib/include \
+            -library /tmp/h142_lib/libh142_sim.a -headers /tmp/h142_lib/include \
+            -output /tmp/h142_lib/H142.xcframework >/tmp/h142_xcfw.log 2>&1
+          X1=$(date +%s)
+          echo "XCFRAMEWORK_CREATE_SEC=$((X1 - X0))"
+
+          plutil -lint /tmp/h142_lib/H142.xcframework/Info.plist
+          P0=$(/usr/libexec/PlistBuddy -c 'Print :AvailableLibraries:0:SupportedPlatform' /tmp/h142_lib/H142.xcframework/Info.plist)
+          P1=$(/usr/libexec/PlistBuddy -c 'Print :AvailableLibraries:1:SupportedPlatform' /tmp/h142_lib/H142.xcframework/Info.plist)
+          echo "XCFRAMEWORK_PLATFORMS=${P0},${P1}"
+          echo "heavy-142 XCFramework created (${P0},${P1})" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_142_XCFRAMEWORK_OK=YES"
