@@ -1,0 +1,85 @@
+name: grok-heavy-124-ios-xctestrun-xcode27-and-macos-audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xctestrun-xcode27-matched:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run build-for-testing then test-without-building under Xcode 27.2
+        run: |
+          set -eu
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          echo "PINNED_XCODE=$(xcodebuild -version | tr '\n' ' ')"
+          RUNTIME=$(xcrun simctl list runtimes -j | jq -r '.runtimes[] | select(.isAvailable == true and (.identifier | contains("iOS"))) | .identifier' | sort | tail -n 1)
+          DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-18-Pro")) | .identifier' | head -n 1)
+          if [ -z "$DEVTYPE" ]; then
+            DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-17-Pro")) | .identifier' | head -n 1)
+          fi
+          echo "SIM_RUNTIME=$RUNTIME"
+          UDID=$(xcrun simctl create "QA124-XCT" "$DEVTYPE" "$RUNTIME")
+          trap 'xcrun simctl shutdown "$UDID" 2>/dev/null || true; xcrun simctl delete "$UDID" 2>/dev/null || true' EXIT
+
+          rm -rf /tmp/qa124-dd
+          S_BFT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/qa124-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E_BFT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "BUILD_FOR_TESTING_MS=$((E_BFT - S_BFT))"
+
+          XCTESTRUN=$(find /tmp/qa124-dd/Build/Products -maxdepth 2 -name "*.xctestrun" | head -n 1)
+          echo "XCTESTRUN_PATH=$XCTESTRUN"
+          test -f "$XCTESTRUN"
+
+          S_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          E_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((E_BOOT - S_BOOT))"
+
+          S_TWB=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -only-testing:TODOListMVVMTests \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO
+          E_TWB=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "TEST_WITHOUT_BUILDING_MS=$((E_TWB - S_TWB))"
+          echo "HEAVY_124_XCTESTRUN_27_OK=YES"
+
+  macos-xcodebuild-json-and-release:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect project list JSON and build MacSample Release
+        run: |
+          set -eu
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -list -json > /tmp/qa124-list.json
+          echo "PROJECT_NAME=$(jq -r '.project.name' /tmp/qa124-list.json)"
+          echo "SCHEMES_COUNT=$(jq -r '.project.schemes | length' /tmp/qa124-list.json)"
+          echo "TARGETS_COUNT=$(jq -r '.project.targets | length' /tmp/qa124-list.json)"
+
+          rm -rf /tmp/qa124-mac-dd
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa124-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MAC_RELEASE_MS=$((E1 - S1))"
+          echo "HEAVY_124_MAC_OK=YES"
