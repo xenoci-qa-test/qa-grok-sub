@@ -1,0 +1,151 @@
+name: grok-heavy-240-ios-alltests-cov-and-macos-dmg-mount
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-alltests-cov-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iOS Simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          printf 'WS_PWD=%s\n' "$PWD"
+          printf 'WS_REAL=%s\n' "$(pwd -P)"
+          UDID="$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | test("iPhone 17")))] | (map(select(.udid == "C2224F16-B791-45A0-AEF6-B388F19F7AF8")) + .) | .[0].udid // empty')"
+          if [ -z "$UDID" ]; then
+            UDID="$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | test("iPhone")))] | .[0].udid // empty')"
+          fi
+          test -n "$UDID"
+          SIM_NAME="$(xcrun simctl list devices available -j | jq -r --arg u "$UDID" '[.devices[] | .[] | select(.udid == $u)] | .[0].name')"
+          printf 'SIM_UDID=%s\n' "$UDID"
+          printf 'SIM_NAME=%s\n' "$SIM_NAME"
+          T0="$(date +%s)"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1="$(date +%s)"
+          printf 'SIM_BOOT_SEC=%s\n' "$((T1 - T0))"
+          printf 'udid=%s\n' "$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Build-for-testing and run all tests with coverage
+        run: |
+          set -euo pipefail
+          UDID="${{ steps.sim.outputs.udid }}"
+          DD="/tmp/h240-ios-dd"
+          RB="/tmp/h240-alltests.xcresult"
+          SHOT="/tmp/h240-sim.png"
+          rm -rf "$DD" "$RB" "$SHOT"
+          T0="$(date +%s)"
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath "$DD" \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1="$(date +%s)"
+          printf 'IOS_BFT_SEC=%s\n' "$((T1 - T0))"
+          T2="$(date +%s)"
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath "$DD" \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RB"
+          T3="$(date +%s)"
+          printf 'IOS_ALL_SEC=%s\n' "$((T3 - T2))"
+          xcrun simctl io "$UDID" screenshot "$SHOT"
+          SHOT_BYTES="$(stat -f%z "$SHOT")"
+          printf 'SHOT_BYTES=%s\n' "$SHOT_BYTES"
+          test "$SHOT_BYTES" -gt 1000
+          SUMMARY_JSON="$(xcrun xcresulttool get test-results summary --path "$RB")"
+          PASSED="$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')"
+          FAILED="$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')"
+          COV_PCT="$(xcrun xccov view --report --json "$RB" | jq -r '(.lineCoverage * 10000 | round) / 100')"
+          printf 'IOS_PASSED=%s\n' "$PASSED"
+          printf 'IOS_FAILED=%s\n' "$FAILED"
+          printf 'IOS_LINE_COV_PCT=%s\n' "$COV_PCT"
+          test "$PASSED" -ge 3
+          test "$FAILED" -eq 0
+          mkdir -p /tmp/h240-ios-art
+          cp "$SHOT" /tmp/h240-ios-art/sim.png
+          ditto -c -k --keepParent "$RB" /tmp/h240-ios-art/alltests.xcresult.zip
+          printf 'HEAVY_240_IOS_OK=YES\n'
+
+      - name: Upload iOS alltests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h240-ios-alltests-cov
+          path: /tmp/h240-ios-art
+          retention-days: 1
+
+  macos-archive-dmg-verify-mount:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive macOS app, build UDZO DMG, verify and mount-check SHA
+        run: |
+          set -euo pipefail
+          ARCH_PATH="/tmp/h240-mac.xcarchive"
+          STAGE="/tmp/h240-dmg-stage"
+          ART="/tmp/h240-mac-art"
+          DMG="$ART/MacSample-h240.dmg"
+          rm -rf "$ARCH_PATH" "$STAGE" "$ART"
+          mkdir -p "$STAGE" "$ART"
+          T0="$(date +%s)"
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCH_PATH" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1="$(date +%s)"
+          printf 'MAC_ARCHIVE_SEC=%s\n' "$((T1 - T0))"
+          APP_PATH="$ARCH_PATH/Products/Applications/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          DSYM_PATH="$ARCH_PATH/dSYMs/MacSample.app.dSYM"
+          test -x "$BIN_PATH"
+          test -d "$DSYM_PATH"
+          BIN_UUID="$(dwarfdump --uuid "$BIN_PATH" | awk '{print $2}' | sort | tr '\n' ' ')"
+          DSYM_UUID="$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}' | sort | tr '\n' ' ')"
+          test -n "$BIN_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          printf 'UUID_MATCH=YES\n'
+          ORIG_BIN_SHA="$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')"
+          cp -R "$APP_PATH" "$STAGE/"
+          T2="$(date +%s)"
+          hdiutil create -volname "MacSampleH240" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          T3="$(date +%s)"
+          printf 'DMG_CREATE_SEC=%s\n' "$((T3 - T2))"
+          hdiutil verify "$DMG"
+          DMG_BYTES="$(stat -f%z "$DMG")"
+          printf 'DMG_BYTES=%s\n' "$DMG_BYTES"
+          MNT="$(hdiutil attach -nobrowse -readonly "$DMG" | awk -F'\t' '/\/Volumes\//{print $NF}' | awk 'NR==1{print}')"
+          test -n "$MNT"
+          MNT_BIN_SHA="$(shasum -a 256 "$MNT/MacSample.app/Contents/MacOS/MacSample" | awk '{print $1}')"
+          hdiutil detach "$MNT" -force
+          printf 'ORIG_BIN_SHA=%s\n' "$ORIG_BIN_SHA"
+          printf 'MNT_BIN_SHA=%s\n' "$MNT_BIN_SHA"
+          test "$ORIG_BIN_SHA" = "$MNT_BIN_SHA"
+          printf 'DMG_MOUNT_SHA_MATCH=YES\n'
+          printf 'HEAVY_240_MAC_OK=YES\n'
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h240-macos-dmg
+          path: /tmp/h240-mac-art
+          retention-days: 1
