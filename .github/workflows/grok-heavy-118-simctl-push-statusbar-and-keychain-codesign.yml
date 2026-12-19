@@ -1,0 +1,123 @@
+name: grok-heavy-118-simctl-push-statusbar-and-keychain-codesign
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-push-statusbar-screenshot:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build install push and capture 941 statusbar screenshot on simulator
+        run: |
+          set -eu
+          RUNTIME=$(xcrun simctl list runtimes -j | jq -r '.runtimes[] | select(.isAvailable == true and (.identifier | contains("iOS"))) | .identifier' | sort | tail -n 1)
+          DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-18-Pro")) | .identifier' | head -n 1)
+          if [ -z "$DEVTYPE" ]; then
+            DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-17-Pro")) | .identifier' | head -n 1)
+          fi
+          UDID=$(xcrun simctl create "QA118-Push" "$DEVTYPE" "$RUNTIME")
+          trap 'xcrun simctl shutdown "$UDID" 2>/dev/null || true; xcrun simctl delete "$UDID" 2>/dev/null || true' EXIT
+
+          rm -rf /tmp/qa118-dd /tmp/qa118-out
+          mkdir -p /tmp/qa118-out
+
+          S_BLD=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/qa118-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E_BLD=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BUILD_MS=$((E_BLD - S_BLD))"
+
+          S_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          E_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((E_BOOT - S_BOOT))"
+
+          APP_PATH="/tmp/qa118-dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl privacy "$UDID" grant all com.example.TODOListMVVM
+          xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM
+          sleep 2
+
+          printf '{"aps":{"alert":{"title":"QA118","body":"Simulated push"},"badge":1}}\n' > /tmp/qa118-out/push.apns
+          xcrun simctl push "$UDID" com.example.TODOListMVVM /tmp/qa118-out/push.apns
+          sleep 2
+
+          xcrun simctl io "$UDID" screenshot /tmp/qa118-out/status941.png
+          test -s /tmp/qa118-out/status941.png
+          echo "SCREENSHOT_BYTES=$(wc -c < /tmp/qa118-out/status941.png | tr -d ' ')"
+          file /tmp/qa118-out/status941.png
+          echo "HEAVY_118_SIM_PUSH_OK=YES"
+
+      - name: Upload simulator screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-118-sim-push-screenshot
+          path: /tmp/qa118-out/status941.png
+          retention-days: 1
+
+  macos-temp-keychain-codesign:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create temporary keychain import ephemeral codesign cert and sign MacSample
+        run: |
+          set -eu
+          rm -rf /tmp/qa118-kc /tmp/qa118-mac-dd
+          mkdir -p /tmp/qa118-kc
+          KC_PATH="/tmp/qa118-kc/qa118.keychain-db"
+          KC_PASS="qa118-ephemeral-pass"
+          cleanup() {
+            security delete-keychain "$KC_PATH" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          printf '%s\n' \
+            '[req]' \
+            'distinguished_name = dn' \
+            'x509_extensions = v3_cs' \
+            'prompt = no' \
+            '[dn]' \
+            'CN = QA118 Ephemeral Signer' \
+            '[v3_cs]' \
+            'keyUsage = digitalSignature' \
+            'extendedKeyUsage = codeSigning' \
+            > /tmp/qa118-kc/cs.cnf
+
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/qa118-kc/cs.key -out /tmp/qa118-kc/cs.crt -days 1 -config /tmp/qa118-kc/cs.cnf 2>/dev/null
+          openssl pkcs12 -export -legacy -out /tmp/qa118-kc/cs.p12 -inkey /tmp/qa118-kc/cs.key -in /tmp/qa118-kc/cs.crt -passout "pass:${KC_PASS}"
+
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 600 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          security list-keychains -d user -s "$KC_PATH" login.keychain-db
+          security import /tmp/qa118-kc/cs.p12 -k "$KC_PATH" -P "$KC_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
+          security find-identity -v -p codesigning "$KC_PATH"
+
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa118-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          APP_PATH="/tmp/qa118-mac-dd/Build/Products/Release/MacSample.app"
+          codesign --force --deep --options runtime --keychain "$KC_PATH" --sign "QA118 Ephemeral Signer" "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "KC_CODESIGN_MS=$((E1 - S1))"
+          echo "HEAVY_118_KC_CODESIGN_OK=YES"
