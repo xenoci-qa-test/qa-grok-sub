@@ -1,0 +1,104 @@
+name: grok-heavy-150-ios-unit-and-net-loopback
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-unit-test-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preboot iPhone simulator and run TODOListMVVMTests
+        run: |
+          set -eu
+          UDID=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | last | .udid')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID" -a "$UDID" != "null"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          rm -rf /tmp/h150_dd /tmp/h150_unit.xcresult
+          T0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath /tmp/h150_dd \
+            -resultBundlePath /tmp/h150_unit.xcresult \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h150_unit.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_UNIT_TEST_SEC=$((T1 - T0))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h150_unit.xcresult)
+          echo "XCRESULT_RESULT=$(echo "$SUMMARY_JSON" | jq -r '.result')"
+          echo "XCRESULT_PASSED=$(echo "$SUMMARY_JSON" | jq -r '.passedTests')"
+          echo "XCRESULT_FAILED=$(echo "$SUMMARY_JSON" | jq -r '.failedTests')"
+
+          xcrun simctl shutdown "$UDID" 2>/dev/null || true
+          ORPHANS=$(pgrep -x ibtoold | wc -l | tr -d ' ' || true)
+          echo "ORPHAN_IBTOOLD=$ORPHANS"
+          pkill -x ibtoold 2>/dev/null || true
+          echo "heavy-150 iOS unit test OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_150_IOS_UNIT_OK=YES"
+
+  macos-net-cdn-loopback-and-macsample:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify curl CDNs localhost HTTP server and MacSample Release build
+        run: |
+          set -eu
+          echo "CURL_PATH=$(command -v curl)"
+          echo "CURL_VER=$(curl --version | awk 'NR==1')"
+
+          GH_HTTPS=$(curl -sS -o /dev/null -w '%{http_code}:%{ssl_verify_result}:%{http_version}' https://api.github.com/zen)
+          echo "GH_HTTPS=$GH_HTTPS"
+
+          DNS_IPS=$(dscacheutil -q host -a name github.com | grep -c 'ip_address:' || true)
+          echo "DNS_GITHUB_IPS=$DNS_IPS"
+          test "$DNS_IPS" -ge 1
+
+          POD_CDN=$(curl -sS -o /dev/null -w '%{http_code}' https://cdn.cocoapods.org/CocoaPods-version.yml)
+          BREW_API=$(curl -sS -o /dev/null -w '%{http_code}' https://formulae.brew.sh/api/formula/jq.json)
+          echo "CDN_CODES=cocoapods:${POD_CDN},brew:${BREW_API}"
+          test "$POD_CDN" = "200"
+          test "$BREW_API" = "200"
+
+          mkdir -p /tmp/h150_www
+          printf 'heavy-150-loopback-ok\n' > /tmp/h150_www/ping.txt
+          python3 -m http.server 18150 --bind 127.0.0.1 --directory /tmp/h150_www >/tmp/h150_srv.log 2>&1 &
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
+          sleep 1
+
+          BODY=$(curl -sS http://127.0.0.1:18150/ping.txt)
+          echo "LOOPBACK_BODY=$BODY"
+          test "$BODY" = "heavy-150-loopback-ok"
+          kill "$SRV_PID" 2>/dev/null || true
+          wait "$SRV_PID" 2>/dev/null || true
+
+          rm -rf /tmp/h150_mac_dd
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h150_mac_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h150_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((M1 - M0))"
+
+          echo "heavy-150 net loopback and MacSample OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_150_NET_MAC_OK=YES"
