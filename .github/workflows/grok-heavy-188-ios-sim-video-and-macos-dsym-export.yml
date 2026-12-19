@@ -1,0 +1,141 @@
+name: grok-heavy-188-ios-sim-video-and-macos-dsym-export
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-record-video-and-twb:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 build-for-testing record video and run unit test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h188-ios-out
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; sims=[x for rt,arr in d.items() if "iOS" in rt for x in arr if x.get("isAvailable") and x.get("name")=="iPhone 17"]; print(sims[0]["udid"] if sims else "")')
+          test -n "$SIM_UDID"
+          printf '%s\n' "SIM_UDID=$SIM_UDID"
+
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((TB1 - TB0))"
+
+          TBFT0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h188-dd \
+            -quiet
+          TBFT1=$(date +%s)
+          printf '%s\n' "IOS_BFT_SEC=$((TBFT1 - TBFT0))"
+
+          APP_PATH=$(find /tmp/h188-dd/Build/Products -maxdepth 3 -name 'TODOListMVVM.app' -type d | awk 'NR==1{print}')
+          test -d "$APP_PATH"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+
+          xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force /tmp/h188-ios-out/sim.mp4 > /tmp/h188-ios-out/record.log 2>&1 &
+          REC_PID=$!
+          sleep 2
+          LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM)
+          printf '%s\n' "LAUNCH_OUT=$LAUNCH_OUT"
+          sleep 3
+          kill -INT "$REC_PID" || true
+          wait "$REC_PID" || true
+
+          if [ -s /tmp/h188-ios-out/sim.mp4 ]; then
+            VID_BYTES=$(stat -f %z /tmp/h188-ios-out/sim.mp4)
+            VID_FILE=$(file -b /tmp/h188-ios-out/sim.mp4)
+            printf '%s\n' "VIDEO_REC_OK=YES"
+            printf '%s\n' "VID_BYTES=$VID_BYTES"
+            printf '%s\n' "VID_FILE=$VID_FILE"
+          else
+            printf '%s\n' "VIDEO_REC_OK=NO"
+            cat /tmp/h188-ios-out/record.log || true
+          fi
+
+          TT0=$(date +%s)
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h188-dd \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/h188-ios-out/h188-ios.xcresult \
+            -quiet
+          TT1=$(date +%s)
+          printf '%s\n' "IOS_TWB_SEC=$((TT1 - TT0))"
+
+          xcrun xcresulttool get test-results summary --path /tmp/h188-ios-out/h188-ios.xcresult > /tmp/h188-ios-out/summary.json
+          python3 -c 'import json; d=json.load(open("/tmp/h188-ios-out/summary.json")); print("IOS_PASSED=" + str(d.get("passedTests")) + " IOS_FAILED=" + str(d.get("failedTests")))'
+          printf '%s\n' "HEAVY_188_IOS_OK=YES"
+
+      - name: Upload iOS video and xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h188-ios-video-and-xcresult
+          path: /tmp/h188-ios-out
+          retention-days: 1
+
+  macos-archive-dsym-uuid-and-xcbeautify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample with dSYM verify UUIDs and zip xcarchive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH=/tmp/h188-MacSample.xcarchive
+          rm -rf "$ARCHIVE_PATH" /tmp/h188-mac-out
+          mkdir -p /tmp/h188-mac-out
+
+          TA0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCHIVE_PATH" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify > /tmp/h188-mac-out/archive-pretty.log
+          TA1=$(date +%s)
+
+          PRETTY_LINES=$(wc -l < /tmp/h188-mac-out/archive-pretty.log | tr -d ' ')
+          APP_BIN="$ARCHIVE_PATH/Products/Applications/MacSample.app/Contents/MacOS/MacSample"
+          DSYM_DIR="$ARCHIVE_PATH/dSYMs/MacSample.app.dSYM"
+          test -f "$APP_BIN"
+          test -d "$DSYM_DIR"
+
+          APP_UUID=$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}' | awk 'NR==1{print}')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_DIR" | awk '{print $2}' | awk 'NR==1{print}')
+          test -n "$APP_UUID"
+          test "$APP_UUID" = "$DSYM_UUID"
+
+          ditto -c -k --sequesterRsrc --keepParent "$ARCHIVE_PATH" /tmp/h188-mac-out/MacSample.xcarchive.zip
+          ZIP_BYTES=$(stat -f %z /tmp/h188-mac-out/MacSample.xcarchive.zip)
+
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((TA1 - TA0))"
+          printf '%s\n' "PRETTY_LINES=$PRETTY_LINES"
+          printf '%s\n' "APP_UUID=$APP_UUID"
+          printf '%s\n' "DSYM_UUID=$DSYM_UUID"
+          printf '%s\n' "UUID_MATCH=YES"
+          printf '%s\n' "ZIP_BYTES=$ZIP_BYTES"
+          printf '%s\n' "HEAVY_188_MAC_OK=YES"
+
+      - name: Upload macOS xcarchive zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h188-macos-xcarchive
+          path: /tmp/h188-mac-out/MacSample.xcarchive.zip
+          retention-days: 1
