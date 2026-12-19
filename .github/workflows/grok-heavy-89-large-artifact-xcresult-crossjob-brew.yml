@@ -1,0 +1,107 @@
+name: grok-heavy-89-large-artifact-xcresult-crossjob-brew
+
+on:
+  workflow_dispatch:
+
+jobs:
+  produce-large-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit Homebrew and generate 64MB payload
+        run: |
+          set -euo pipefail
+          echo "BREW_VER=$(brew --version | awk 'NR==1{print; exit}')"
+          echo "BREW_PREFIX=$(brew --prefix)"
+          echo "BREW_CACHE=$(brew --cache)"
+          echo "BREW_FORMULAE_COUNT=$(brew list --formula | wc -l | tr -d ' ')"
+          echo "BREW_CASK_COUNT=$(brew list --cask | wc -l | tr -d ' ')"
+          mkdir -p /tmp/qa-89-payload
+          python3 -c '
+          import hashlib, os
+          data = os.urandom(64 * 1024 * 1024)
+          open("/tmp/qa-89-payload/blob64m.bin", "wb").write(data)
+          sha = hashlib.sha256(data).hexdigest()
+          open("/tmp/qa-89-payload/blob64m.sha256", "w").write(sha + "\n")
+          print("PAYLOAD_64M_SHA256=" + sha)
+          '
+
+      - name: Run iOS unit tests and export xcresult
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for rt, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "SIM_UDID=$SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          rm -rf /tmp/qa-89-test.xcresult /tmp/qa-89-payload/qa-89-test.xcresult.tar
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -maximum-concurrent-test-simulator-destinations 1 \
+            -resultBundlePath /tmp/qa-89-test.xcresult \
+            -derivedDataPath /tmp/qa-89-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "UNIT_TEST_MS=$((END_MS - START_MS))"
+          tar -cf /tmp/qa-89-payload/qa-89-test.xcresult.tar -C /tmp qa-89-test.xcresult
+          echo "XCRESULT_TAR_BYTES=$(wc -c < /tmp/qa-89-payload/qa-89-test.xcresult.tar | tr -d ' ')"
+          xcrun simctl shutdown "$SIM_UDID" || true
+
+      - name: Upload 64MB payload and xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-89-large-and-xcresult
+          path: /tmp/qa-89-payload
+          compression-level: 0
+          retention-days: 1
+
+  consume-and-verify:
+    runs-on: xenobox-macos-latest
+    needs: [produce-large-and-xcresult]
+    timeout-minutes: 10
+    steps:
+      - name: Download 64MB payload and xcresult artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: heavy-89-large-and-xcresult
+          path: /tmp/qa-89-dl
+
+      - name: Verify 64MB SHA256 and parse xcresult via xcresulttool
+        run: |
+          set -euo pipefail
+          EXP_SHA=$(cat /tmp/qa-89-dl/blob64m.sha256 | tr -d ' \n')
+          ACT_SHA=$(shasum -a 256 /tmp/qa-89-dl/blob64m.bin | awk '{print $1}')
+          echo "DL_64M_EXP=$EXP_SHA"
+          echo "DL_64M_ACT=$ACT_SHA"
+          test "$EXP_SHA" = "$ACT_SHA"
+          echo "DL_64M_SHA_OK=YES"
+          mkdir -p /tmp/qa-89-unpack
+          tar -xf /tmp/qa-89-dl/qa-89-test.xcresult.tar -C /tmp/qa-89-unpack
+          xcrun xcresulttool get test-results summary --path /tmp/qa-89-unpack/qa-89-test.xcresult > /tmp/qa-89-summary.json
+          python3 -c '
+          import json
+          s = json.load(open("/tmp/qa-89-summary.json"))
+          print(f"XCRESULT_SUMMARY=passed:{s.get(\"passedTests\")} failed:{s.get(\"failedTests\")} result:{s.get(\"result\")}")
+          assert s.get("failedTests") == 0 and s.get("passedTests", 0) >= 1
+          '
+          echo "CROSSJOB_XCRESULT_OK=YES"
+          echo "HEAVY_89_ALL_OK=YES"
