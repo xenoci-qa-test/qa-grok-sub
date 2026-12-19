@@ -1,0 +1,88 @@
+name: grok-heavy-154-ios-video-diag-and-macos-ditto
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-recordvideo-diag:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Diagnose iOS Simulator recordVideo on iPhone 17
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17") | .udid' | sed -n '1p')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcodebuild -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath /tmp/h154_dd build > /tmp/h154_build.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T3=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T3 - T2))"
+          APP_PATH="/tmp/h154_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          rm -f /tmp/h154_sim.mp4 /tmp/h154_rec.log
+          xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force /tmp/h154_sim.mp4 > /tmp/h154_rec.log 2>&1 &
+          REC_PID=$!
+          echo "REC_PID=$REC_PID"
+          sleep 4
+          kill -INT "$REC_PID" 2>/dev/null || true
+          STOPPED=NO
+          for i in $(seq 1 15); do
+            if ! kill -0 "$REC_PID" 2>/dev/null; then
+              STOPPED=YES
+              break
+            fi
+            sleep 1
+          done
+          echo "REC_STOPPED_ON_SIGINT=$STOPPED"
+          if [ "$STOPPED" = "NO" ]; then
+            kill -TERM "$REC_PID" 2>/dev/null || true
+            sleep 2
+            kill -KILL "$REC_PID" 2>/dev/null || true
+          fi
+          wait "$REC_PID" || echo "REC_WAIT_RC=$?"
+          echo "=== REC_LOG_BEGIN ==="
+          cat /tmp/h154_rec.log || true
+          echo "=== REC_LOG_END ==="
+          test -f /tmp/h154_sim.mp4
+          SIM_VIDEO_BYTES=$(stat -f%z /tmp/h154_sim.mp4)
+          echo "SIM_VIDEO_BYTES=$SIM_VIDEO_BYTES"
+          file /tmp/h154_sim.mp4
+          python3 -c 'data = open("/tmp/h154_sim.mp4", "rb").read(16); print("MP4_HAS_FTYP=" + str(b"ftyp" in data)); assert b"ftyp" in data'
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_154_SIM_VIDEO_OK=YES"
+
+  macos-ditto-zip-and-plist-audit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MacSample Release ditto zip roundtrip and inspect
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h154_mac_dd CODE_SIGNING_ALLOWED=NO build > /tmp/h154_mac_build.log 2>&1
+          T1=$(date +%s)
+          echo "MACOS_RELEASE_BUILD_SEC=$((T1 - T0))"
+          APP_SRC="/tmp/h154_mac_dd/Build/Products/Release/MacSample.app"
+          test -d "$APP_SRC"
+          rm -rf /tmp/h154_zip /tmp/h154_unzip
+          mkdir -p /tmp/h154_zip /tmp/h154_unzip
+          ditto -c -k --sequesterRsrc --keepParent "$APP_SRC" /tmp/h154_zip/MacSample.zip
+          ZIP_BYTES=$(stat -f%z /tmp/h154_zip/MacSample.zip)
+          echo "DITTO_ZIP_BYTES=$ZIP_BYTES"
+          ditto -x -k /tmp/h154_zip/MacSample.zip /tmp/h154_unzip
+          ORIG_SHA=$(shasum -a 256 "$APP_SRC/Contents/MacOS/MacSample" | awk '{print $1}')
+          UNZIP_SHA=$(shasum -a 256 /tmp/h154_unzip/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          echo "BIN_SHA_MATCH=$( [ "$ORIG_SHA" = "$UNZIP_SHA" ] && echo YES || echo NO )"
+          test "$ORIG_SHA" = "$UNZIP_SHA"
+          dwarfdump --uuid "$APP_SRC/Contents/MacOS/MacSample"
+          plutil -convert json -o - "$APP_SRC/Contents/Info.plist" | jq -r '.CFBundleIdentifier + ":" + .CFBundleShortVersionString'
+          echo "HEAVY_154_MACOS_DITTO_OK=YES"
