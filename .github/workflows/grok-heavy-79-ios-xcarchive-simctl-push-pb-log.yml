@@ -1,0 +1,94 @@
+name: grok-heavy-79-ios-xcarchive-simctl-push-pb-log
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xcarchive-and-simctl-controls:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build iOS generic xcarchive without codesign
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="/tmp/qa-heavy-79-TODOListMVVM.xcarchive"
+          rm -rf "$ARCHIVE_PATH"
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild archive \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -quiet
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_ARCHIVE_MS=$((END_MS - START_MS))"
+          test -f "$ARCHIVE_PATH/Info.plist"
+          APP_BIN=$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 2 -name "TODOListMVVM" -type f | awk 'NR==1{print; exit}')
+          test -n "$APP_BIN"
+          echo "ARCHIVE_LIPO=$(lipo -info "$APP_BIN")"
+          echo "ARCHIVE_BYTES=$(du -sk "$ARCHIVE_PATH" | awk '{print $1}')"
+          echo "IOS_ARCHIVE_OK=YES"
+
+      - name: Simulator push clipboard privacy screenshot and unified log
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for rt, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "SIM_UDID=$SIM_UDID"
+          BOOT_START=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          BOOT_END=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((BOOT_END - BOOT_START))"
+          printf '%s' 'xenobox-clipboard-79' | xcrun simctl pbcopy "$SIM_UDID"
+          PB_OUT=$(xcrun simctl pbpaste "$SIM_UDID")
+          echo "SIM_PBPASTE=$PB_OUT"
+          test "$PB_OUT" = "xenobox-clipboard-79"
+          echo "SIM_CLIPBOARD_OK=YES"
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath /tmp/qa-heavy-79-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          APP_PATH="/tmp/qa-heavy-79-dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl privacy "$SIM_UDID" grant photos com.example.TODOListMVVM
+          echo "SIM_PRIVACY_OK=YES"
+          python3 -c 'import json; open("/tmp/qa-push-79.apns","w").write(json.dumps({"aps":{"alert":{"title":"QA79","body":"Push check"},"badge":1}}))'
+          xcrun simctl push "$SIM_UDID" com.example.TODOListMVVM /tmp/qa-push-79.apns
+          echo "SIM_PUSH_OK=YES"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          sleep 2
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/qa-79-screen.png
+          SCREEN_BYTES=$(wc -c < /tmp/qa-79-screen.png | tr -d ' ')
+          echo "SIM_SCREENSHOT_BYTES=$SCREEN_BYTES"
+          test "$SCREEN_BYTES" -gt 1000
+          echo "SIM_SCREENSHOT_OK=YES"
+          LOG_START=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl spawn "$SIM_UDID" log show --last 15s --style compact > /tmp/qa-79-simlog.txt 2>/dev/null || true
+          LOG_END=$(python3 -c 'import time; print(int(time.time()*1000))')
+          LOG_LINES=$(wc -l < /tmp/qa-79-simlog.txt | tr -d ' ')
+          echo "SIM_LOG_SHOW_MS=$((LOG_END - LOG_START))"
+          echo "SIM_LOG_SHOW_LINES=$LOG_LINES"
+          test "$LOG_LINES" -gt 0
+          echo "SIM_LOG_SHOW_OK=YES"
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_79_ALL_OK=YES"
