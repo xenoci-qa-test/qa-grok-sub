@@ -1,0 +1,100 @@
+name: grok-heavy-180-ios-sim-accessibility-cov-and-macos-xcode266
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-accessibility-and-cov-test:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 accessibility screenshot and coverage unit test
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h180_ios.xcresult /tmp/h180_acc.png
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; c=[x["udid"] for r,xs in d.items() if "iOS" in r for x in xs if x["name"]=="iPhone 17"]; print(c[0] if c else "")')
+          test -n "$UDID"
+          printf '%s\n' "SIM_UDID=$UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+          xcrun simctl ui "$UDID" content_size extra-large
+          xcrun simctl ui "$UDID" increase_contrast enabled
+          xcrun simctl io "$UDID" screenshot /tmp/h180_acc.png
+          ACC_BYTES=$(stat -f%z /tmp/h180_acc.png)
+          printf '%s\n' "ACC_SHOT_BYTES=$ACC_BYTES"
+          test "$ACC_BYTES" -gt 10000
+          xcrun simctl ui "$UDID" content_size medium
+          xcrun simctl ui "$UDID" increase_contrast disabled
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            -only-testing:TODOListMVVMTests \
+            -resultBundlePath /tmp/h180_ios.xcresult \
+            -quiet
+          T3=$(date +%s)
+          printf '%s\n' "IOS_COV_TEST_SEC=$((T3 - T2))"
+          SUMMARY=$(xcrun xcresulttool get test-results summary --path /tmp/h180_ios.xcresult | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s.get("passedTests",-1); f=s.get("failedTests",-1); print("IOS_PASSED=" + str(p) + " IOS_FAILED=" + str(f)); sys.exit(0 if (p>=1 and f==0) else 1)')
+          printf '%s\n' "$SUMMARY"
+          COV_OUT=$(xcrun xccov view --report --json /tmp/h180_ios.xcresult | python3 -c 'import json,sys; d=json.load(sys.stdin); print("IOS_LINE_COV_PCT=" + str(round(d.get("lineCoverage",0)*100,2)) + " COV_TARGETS=" + str(len(d.get("targets",[]))))')
+          printf '%s\n' "$COV_OUT"
+          printf '%s\n' "HEAVY_180_IOS_OK=YES"
+
+      - name: Upload iOS coverage xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h180-ios-cov-xcresult
+          path: /tmp/h180_ios.xcresult
+
+  macos-xcode266-archive-and-swiftlint:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample with Xcode 26.6 if present and run swiftlint
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h180_mac.xcarchive
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+            printf '%s\n' "XCODE_266_PRESENT=YES"
+          else
+            printf '%s\n' "XCODE_266_PRESENT=NO"
+          fi
+          xcodebuild -version
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath /tmp/h180_mac.xcarchive \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            -quiet
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((T1 - T0))"
+          APP_PATH="/tmp/h180_mac.xcarchive/Products/Applications/MacSample.app"
+          DSYM_PATH="/tmp/h180_mac.xcarchive/dSYMs/MacSample.app.dSYM"
+          test -d "$APP_PATH"
+          test -d "$DSYM_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          BIN_UUID=$(dwarfdump --uuid "$APP_PATH/Contents/MacOS/MacSample" | awk '{print $2}' | sort | tr '\n' ',')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}' | sort | tr '\n' ',')
+          printf '%s\n' "BIN_UUID=$BIN_UUID"
+          printf '%s\n' "DSYM_UUID=$DSYM_UUID"
+          test -n "$BIN_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          LINT_LINES=$( (swiftlint lint --quiet || true) | wc -l | tr -d ' ')
+          printf '%s\n' "SWIFTLINT_LINES=$LINT_LINES"
+          printf '%s\n' "HEAVY_180_MAC_OK=YES"
