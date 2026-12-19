@@ -1,0 +1,91 @@
+name: grok-heavy-34-simctl-video-screenshot-lifecycle
+
+on:
+  workflow_dispatch:
+
+jobs:
+  simctl-video-lifecycle:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build app, capture screenshot & 3s recordVideo MP4
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa34-dd /tmp/qa34-out
+          mkdir -p /tmp/qa34-out
+
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath /tmp/qa34-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "APP_BUILD_MS=$((T1 - T0))"
+
+          APP_PATH="$(find /tmp/qa34-dd/Build/Products -maxdepth 3 -name 'TODOListMVVM.app' | head -n 1)"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_PATH}/Info.plist")"
+
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          ios_runtimes = sorted([k for k in data["devices"].keys() if "iOS" in k], reverse=True)
+          for rt in ios_runtimes:
+              for d in data["devices"][rt]:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          echo "SIM_UDID=${SIM_UDID} BUNDLE_ID=${BUNDLE_ID}"
+
+          TB0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          TB1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIM_BOOT_MS=$((TB1 - TB0))"
+
+          TL0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl status_bar "${SIM_UDID}" override --time "9:41" --batteryState charged --batteryLevel 100
+          xcrun simctl install "${SIM_UDID}" "${APP_PATH}"
+          xcrun simctl privacy "${SIM_UDID}" grant all "${BUNDLE_ID}"
+          LAUNCH_OUT="$(xcrun simctl launch "${SIM_UDID}" "${BUNDLE_ID}")"
+          echo "LAUNCH_OUT=${LAUNCH_OUT}"
+          sleep 2
+
+          xcrun simctl io "${SIM_UDID}" screenshot /tmp/qa34-out/app-screen.png
+          file /tmp/qa34-out/app-screen.png
+          ls -lh /tmp/qa34-out/app-screen.png
+
+          TV0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl io "${SIM_UDID}" recordVideo --codec=h264 --force /tmp/qa34-out/app-video.mp4 > /tmp/qa34-out/rec.log 2>&1 &
+          REC_PID=$!
+          sleep 3
+          kill -INT "${REC_PID}" || true
+          wait "${REC_PID}" || true
+          TV1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "RECORD_VIDEO_MS=$((TV1 - TV0))"
+          cat /tmp/qa34-out/rec.log || true
+          file /tmp/qa34-out/app-video.mp4
+          ls -lh /tmp/qa34-out/app-video.mp4
+          test -s /tmp/qa34-out/app-video.mp4
+
+          xcrun simctl terminate "${SIM_UDID}" "${BUNDLE_ID}"
+          xcrun simctl uninstall "${SIM_UDID}" "${BUNDLE_ID}"
+          xcrun simctl shutdown "${SIM_UDID}" || true
+          TL1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIMCTL_FULL_MS=$((TL1 - TL0)) SIMCTL_VIDEO_OK=YES"
+
+      - name: Upload screenshot and recorded MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa34-simctl-media
+          path: |
+            /tmp/qa34-out/app-screen.png
+            /tmp/qa34-out/app-video.mp4
+          retention-days: 1
