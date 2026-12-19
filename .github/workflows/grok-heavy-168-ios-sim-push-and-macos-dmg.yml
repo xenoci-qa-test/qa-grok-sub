@@ -1,0 +1,90 @@
+name: grok-heavy-168-ios-sim-push-and-macos-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-push-and-container-io:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build install push and verify app data container on iPhone 17
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name=="iPhone 17")][0].udid')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Debug \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h168_ios_dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T3=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T3 - T2))"
+          APP_PATH="/tmp/h168_ios_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP_PATH"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          printf '%s\n' '{"aps":{"alert":"H168 push","badge":1}}' > /tmp/h168_push.apns
+          xcrun simctl push "$SIM_UDID" com.example.TODOListMVVM /tmp/h168_push.apns
+          echo "SIM_PUSH_OK=YES"
+          DATA_DIR=$(xcrun simctl get_app_container "$SIM_UDID" com.example.TODOListMVVM data)
+          echo "DATA_DIR=$DATA_DIR"
+          test -d "$DATA_DIR"
+          printf '%s\n' 'H168_CONTAINER_MARKER' > "$DATA_DIR/Documents/h168.txt"
+          MARKER=$(cat "$DATA_DIR/Documents/h168.txt")
+          test "$MARKER" = "H168_CONTAINER_MARKER"
+          echo "CONTAINER_IO_OK=YES"
+          xcrun simctl terminate "$SIM_UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_168_IOS_OK=YES"
+
+  macos-hdiutil-dmg-roundtrip:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build MacSample package DMG verify mount and compare SHA256
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath /tmp/h168_mac_dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          echo "MAC_BUILD_SEC=$((T1 - T0))"
+          APP="/tmp/h168_mac_dd/Build/Products/Release/MacSample.app"
+          test -d "$APP"
+          ORIG_SHA=$(shasum -a 256 "$APP/Contents/MacOS/MacSample" | awk '{print $1}')
+          mkdir -p /tmp/h168_dmg_src
+          cp -R "$APP" /tmp/h168_dmg_src/
+          T2=$(date +%s)
+          hdiutil create -volname MacSample168 -srcfolder /tmp/h168_dmg_src -ov -format UDZO /tmp/h168.dmg
+          hdiutil verify /tmp/h168.dmg
+          T3=$(date +%s)
+          DMG_BYTES=$(stat -f%z /tmp/h168.dmg)
+          echo "DMG_CREATE_VERIFY_SEC=$((T3 - T2)) DMG_BYTES=$DMG_BYTES"
+          mkdir -p /tmp/h168_mnt
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/h168_mnt /tmp/h168.dmg
+          MNT_SHA=$(shasum -a 256 /tmp/h168_mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h168_mnt
+          echo "ORIG_SHA=$ORIG_SHA"
+          echo "MNT_SHA=$MNT_SHA"
+          test "$ORIG_SHA" = "$MNT_SHA"
+          echo "DMG_SHA_MATCH=YES"
+          echo "HEAVY_168_DMG_OK=YES"
