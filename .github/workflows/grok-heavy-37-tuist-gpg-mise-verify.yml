@@ -1,0 +1,98 @@
+name: grok-heavy-37-tuist-gpg-mise-verify
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tuist-gpg-mise:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test Tuist project generation & xcodebuild
+        run: |
+          set -euo pipefail
+          tuist version
+          rm -rf /tmp/qa37-tuist
+          mkdir -p /tmp/qa37-tuist/Sources
+
+          cat <<'EOF' > /tmp/qa37-tuist/Project.swift
+          import ProjectDescription
+
+          let project = Project(
+              name: "QATuistKit",
+              targets: [
+                  .target(
+                      name: "QATuistKit",
+                      destinations: .iOS,
+                      product: .framework,
+                      bundleId: "com.xenoci.qatuistkit",
+                      sources: ["Sources/**"]
+                  )
+              ]
+          )
+          EOF
+
+          cat <<'EOF' > /tmp/qa37-tuist/Sources/Hello.swift
+          public struct QATuistHello {
+              public static func greeting() -> String { "hello-tuist" }
+          }
+          EOF
+
+          cd /tmp/qa37-tuist
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          tuist generate --no-open
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "TUIST_GEN_MS=$((T1 - T0))"
+
+          ls -la /tmp/qa37-tuist
+          T2=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcodebuild build \
+            -workspace QATuistKit.xcworkspace \
+            -scheme QATuistKit \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath /tmp/qa37-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "TUIST_BUILD_MS=$((T3 - T2)) TUIST_OK=YES"
+
+      - name: Test ephemeral GPG keygen + signed git commit & verify
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa37-gpg /tmp/qa37-repo
+          mkdir -p /tmp/qa37-gpg /tmp/qa37-repo
+          chmod 700 /tmp/qa37-gpg
+          export GNUPGHOME=/tmp/qa37-gpg
+
+          cat <<'EOF' > /tmp/qa37-gpg/batch.txt
+          %no-protection
+          Key-Type: eddsa
+          Key-Curve: ed25519
+          Name-Real: XenoCI QA Bot
+          Name-Email: qa@xenoci.local
+          Expire-Date: 0
+          %commit
+          EOF
+
+          gpg --batch --generate-key /tmp/qa37-gpg/batch.txt
+          KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')"
+          echo "GPG_KEY_ID=${KEY_ID}"
+
+          cd /tmp/qa37-repo
+          git init -b main
+          git config user.name "XenoCI QA Bot"
+          git config user.email "qa@xenoci.local"
+          git config user.signingkey "${KEY_ID}"
+          echo "signed payload" > README.md
+          git add README.md
+          git commit -S -m "test signed commit"
+          git verify-commit HEAD
+          echo "GPG_GIT_SIGN_OK=YES"
+
+      - name: Verify mise & rbenv versions
+        run: |
+          set -euo pipefail
+          mise --version
+          mise ls || true
+          rbenv --version
+          rbenv versions || true
+          echo "MISE_RBENV_OK=YES"
