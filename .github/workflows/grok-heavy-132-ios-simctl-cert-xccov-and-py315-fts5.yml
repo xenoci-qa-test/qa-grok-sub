@@ -1,0 +1,105 @@
+name: grok-heavy-132-ios-simctl-cert-xccov-and-py315-fts5
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-root-cert-and-xccov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inject simulator root cert run coverage tests and inspect xcresult
+        run: |
+          set -eu
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+
+          DERIVED="/tmp/heavy132_ios_dd"
+          XCRESULT="/tmp/heavy132_ios.xcresult"
+          CA_KEY="/tmp/heavy132_ca.key"
+          CA_CRT="/tmp/heavy132_ca.cer"
+          rm -rf "$DERIVED" "$XCRESULT" "$CA_KEY" "$CA_CRT"
+
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$CA_KEY" -out "$CA_CRT" \
+            -subj "/CN=Heavy132SimCA" 2>/dev/null
+          test -f "$CA_CRT"
+
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            (.devices | to_entries | map(select(.key | contains("iOS-27-2"))) | .[0].value // [])
+            + (.devices | to_entries | map(select(.key | contains("iOS"))) | map(.value[]) )
+            | map(select(.name | startswith("iPhone"))) | .[0].udid // empty
+          ')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          xcrun simctl keychain "$UDID" add-root-cert "$CA_CRT"
+          echo "SIMCTL_ROOT_CERT_OK=YES"
+
+          T0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "$DERIVED" \
+            -resultBundlePath "$XCRESULT" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy132_test.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_COV_TEST_SEC=$((T1 - T0))"
+
+          COV_JSON="/tmp/heavy132_cov.json"
+          xcrun xccov view --report --json "$XCRESULT" > "$COV_JSON"
+          echo "XCCOV_BYTES=$(wc -c < "$COV_JSON" | tr -d ' ')"
+          echo "XCCOV_TARGETS=$(jq '.targets | length' "$COV_JSON")"
+          echo "XCCOV_LINE_COV=$(jq -r '.lineCoverage' "$COV_JSON")"
+
+          TESTS_JSON="/tmp/heavy132_tests.json"
+          xcrun xcresulttool get test-results tests --path "$XCRESULT" > "$TESTS_JSON"
+          echo "XCRESULT_TESTS_BYTES=$(wc -c < "$TESTS_JSON" | tr -d ' ')"
+
+          xcrun simctl shutdown "$UDID" || true
+          ORPHAN_IBTOOLD=$(pgrep ibtoold 2>/dev/null | wc -l | tr -d ' ')
+          echo "ORPHAN_IBTOOLD=$ORPHAN_IBTOOLD"
+          echo "HEAVY_132_IOS_CERT_XCCOV_OK=YES"
+
+  macos-py315-file-mp-and-sqlite-fts5:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Python 315 file multiprocessing SQLite FTS5 and MacSample build
+        run: |
+          set -eu
+          echo "PYTHON_VERSION=$(python3 --version)"
+          SCRIPT="/tmp/heavy132_mp.py"
+          printf 'import os, sqlite3, multiprocessing as mp\ndef sq(x):\n    return x * x\nif __name__ == "__main__":\n    with mp.Pool(4) as pool:\n        res = sum(pool.map(sq, range(1, 21)))\n    print(f"PY_MP_SUM={res}")\n    assert res == 2870\n    db_path = os.path.join(os.getcwd(), ".heavy132_fts5.db")\n    if os.path.exists(db_path):\n        os.remove(db_path)\n    conn = sqlite3.connect(db_path)\n    conn.execute("PRAGMA journal_mode=WAL")\n    conn.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")\n    rows = [(f"doc-{i}", f"xenobox macos runner heavy qa test item {i}") for i in range(500)]\n    conn.executemany("INSERT INTO docs(title, body) VALUES (?, ?)", rows)\n    conn.commit()\n    cnt = conn.execute("SELECT count(*) FROM docs WHERE docs MATCH ?", ("xenobox AND runner",)).fetchone()[0]\n    conn.close()\n    for ext in ("", "-wal", "-shm"):\n        p = db_path + ext\n        if os.path.exists(p):\n            os.remove(p)\n    print(f"SQLITE_FTS5_MATCHES={cnt}")\n    assert cnt == 500\n' > "$SCRIPT"
+          python3 "$SCRIPT"
+
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/heavy132_mac_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy132_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_RELEASE_SEC=$((M1 - M0))"
+
+          echo "heavy-132 Python 3.15 mp SQLite FTS5 and MacSample OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_132_MACOS_PY_FTS5_OK=YES"
