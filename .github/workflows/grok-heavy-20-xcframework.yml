@@ -1,0 +1,98 @@
+name: grok-heavy-20-xcframework
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-xcframework:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate framework + archive iOS Device & Simulator + create XCFramework
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa20-xcf
+          mkdir -p /tmp/qa20-xcf/Sources
+
+          cat << 'EOF' > /tmp/qa20-xcf/Sources/XenoKit.swift
+          public struct XenoKit {
+              public static let version = "1.0.0"
+              public static func multiply(_ a: Int, _ b: Int) -> Int { a * b }
+          }
+          EOF
+
+          cat << 'EOF' > /tmp/qa20-xcf/project.yml
+          name: XenoKit
+          options:
+            bundleIdPrefix: com.xenoci.qa
+          targets:
+            XenoKit:
+              type: framework
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources: [Sources]
+              settings:
+                base:
+                  BUILD_LIBRARY_FOR_DISTRIBUTION: YES
+                  SKIP_INSTALL: NO
+                  DEFINES_MODULE: YES
+          EOF
+
+          cd /tmp/qa20-xcf
+          xcodegen generate
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild archive \
+            -project XenoKit.xcodeproj \
+            -scheme XenoKit \
+            -destination "generic/platform=iOS" \
+            -archivePath /tmp/qa20-xcf/ios.xcarchive \
+            -derivedDataPath /tmp/qa20-xcf/dd \
+            SKIP_INSTALL=NO \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            CODE_SIGNING_ALLOWED=NO | xcbeautify
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "ARCHIVE_IOS_DEVICE_MS=$((T1 - T0))"
+
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild archive \
+            -project XenoKit.xcodeproj \
+            -scheme XenoKit \
+            -destination "generic/platform=iOS Simulator" \
+            -archivePath /tmp/qa20-xcf/sim.xcarchive \
+            -derivedDataPath /tmp/qa20-xcf/dd \
+            SKIP_INSTALL=NO \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            CODE_SIGNING_ALLOWED=NO | xcbeautify
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "ARCHIVE_IOS_SIM_MS=$((T3 - T2))"
+
+          T4=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild -create-xcframework \
+            -framework /tmp/qa20-xcf/ios.xcarchive/Products/Library/Frameworks/XenoKit.framework \
+            -framework /tmp/qa20-xcf/sim.xcarchive/Products/Library/Frameworks/XenoKit.framework \
+            -output /tmp/qa20-xcf/XenoKit.xcframework
+          T5=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "CREATE_XCFRAMEWORK_MS=$((T5 - T4))"
+
+          echo "--- lipo -info ---"
+          lipo -info /tmp/qa20-xcf/XenoKit.xcframework/ios-arm64/XenoKit.framework/XenoKit
+          lipo -info /tmp/qa20-xcf/XenoKit.xcframework/ios-arm64_x86_64-simulator/XenoKit.framework/XenoKit || \
+            lipo -info /tmp/qa20-xcf/XenoKit.xcframework/ios-arm64-simulator/XenoKit.framework/XenoKit
+
+          (cd /tmp/qa20-xcf && zip -qry XenoKit.xcframework.zip XenoKit.xcframework)
+          shasum -a 256 /tmp/qa20-xcf/XenoKit.xcframework.zip
+          ls -lh /tmp/qa20-xcf/XenoKit.xcframework.zip
+
+      - name: Upload XCFramework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenokit-xcframework
+          path: /tmp/qa20-xcf/XenoKit.xcframework.zip
+          retention-days: 1
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf /tmp/qa20-xcf
