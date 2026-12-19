@@ -1,0 +1,76 @@
+name: grok-heavy-204-ios-sim-alltests-and-macos-universal
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-privacy-and-all-tests:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 verify simctl privacy pasteboard and run all tests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name == "iPhone 17" and .isAvailable == true)][0].udid')
+          test -n "$SIM_UDID"
+          test "$SIM_UDID" != "null"
+          printf '%s\n' "SIM_UDID=${SIM_UDID}"
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          SIM_BOOT_SEC=$((TB1 - TB0))
+          printf '%s' "xenobox-h204-pb" | xcrun simctl pbcopy "$SIM_UDID"
+          PB_VAL=$(xcrun simctl pbpaste "$SIM_UDID")
+          test "$PB_VAL" = "xenobox-h204-pb"
+          xcrun simctl privacy "$SIM_UDID" grant photos com.example.TODOListMVVM
+          rm -rf /tmp/h204_dd /tmp/h204.xcresult
+          TBF0=$(date +%s)
+          xcodebuild build-for-testing -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "platform=iOS Simulator,id=${SIM_UDID}" -derivedDataPath /tmp/h204_dd -enableCodeCoverage YES CODE_SIGNING_ALLOWED=NO
+          TBF1=$(date +%s)
+          IOS_BFT_SEC=$((TBF1 - TBF0))
+          TT0=$(date +%s)
+          xcodebuild test-without-building -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "platform=iOS Simulator,id=${SIM_UDID}" -derivedDataPath /tmp/h204_dd -parallel-testing-enabled NO -enableCodeCoverage YES -resultBundlePath /tmp/h204.xcresult CODE_SIGNING_ALLOWED=NO
+          TT1=$(date +%s)
+          IOS_ALL_SEC=$((TT1 - TT0))
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h204.xcresult)
+          IOS_PASSED=$(printf '%s' "$SUMMARY_JSON" | jq -r '.passedTests')
+          IOS_FAILED=$(printf '%s' "$SUMMARY_JSON" | jq -r '.failedTests')
+          IOS_LINE_COV_PCT=$(xcrun xccov view --report --json /tmp/h204.xcresult | jq -r '(.lineCoverage * 10000 | round) / 100')
+          printf '%s\n' "SIM_BOOT_SEC=${SIM_BOOT_SEC}" "PB_MATCH=YES" "PRIVACY_GRANT_OK=YES" "IOS_BFT_SEC=${IOS_BFT_SEC}" "IOS_ALL_SEC=${IOS_ALL_SEC}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "IOS_LINE_COV_PCT=${IOS_LINE_COV_PCT}"
+          test "$IOS_PASSED" -ge 4
+          test "$IOS_FAILED" -eq 0
+          printf '%s\n' "HEAVY_204_IOS_OK=YES"
+      - name: Upload iOS all-tests xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h204-ios-all-xcresult
+          path: /tmp/h204.xcresult
+          retention-days: 1
+
+  macos-universal-build-and-lipo:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal MacSample verify lipo otool and ad-hoc codesign
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h204_mac
+          T0=$(date +%s)
+          xcodebuild build -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h204_mac ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          MAC_UNIV_SEC=$((T1 - T0))
+          APP_PATH="/tmp/h204_mac/Build/Products/Release/MacSample.app"
+          APP_BIN="${APP_PATH}/Contents/MacOS/MacSample"
+          test -f "$APP_BIN"
+          MAC_ARCHS=$(lipo -archs "$APP_BIN")
+          OTOOL_LINES=$(otool -L "$APP_BIN" | wc -l | tr -d ' ')
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          printf '%s\n' "MAC_UNIV_SEC=${MAC_UNIV_SEC}" "MAC_ARCHS=${MAC_ARCHS}" "OTOOL_LINES=${OTOOL_LINES}" "ADHOC_CODESIGN_OK=YES"
+          printf '%s\n' "$MAC_ARCHS" | grep -q "x86_64"
+          printf '%s\n' "$MAC_ARCHS" | grep -q "arm64"
+          printf '%s\n' "HEAVY_204_MAC_OK=YES"
