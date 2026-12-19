@@ -1,0 +1,103 @@
+name: grok-heavy-25-coverage-xcresult-snapshot
+
+on:
+  workflow_dispatch:
+
+jobs:
+  coverage-and-snapshot:
+    runs-on: xenobox-macos-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone simulator, capture screenshot & verify with sips
+        id: sim
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qa25-out
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          ios_runtimes = sorted([k for k in data["devices"].keys() if "iOS" in k], reverse=True)
+          for rt in ios_runtimes:
+              for d in data["devices"][rt]:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          echo "SIM_UDID=${SIM_UDID}"
+          echo "sim_udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
+
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIM_BOOT_MS=$((T1 - T0))"
+
+          T2=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl io "${SIM_UDID}" screenshot /tmp/qa25-out/sim-home.png
+          T3=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIM_SCREENSHOT_MS=$((T3 - T2))"
+
+          ls -lh /tmp/qa25-out/sim-home.png
+          sips -g pixelWidth -g pixelHeight -g format /tmp/qa25-out/sim-home.png
+          test -s /tmp/qa25-out/sim-home.png
+
+      - name: Run unit tests with Code Coverage & xcresult bundle
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.sim_udid }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa25-dd /tmp/qa25-out/qa25.xcresult
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath /tmp/qa25-dd \
+            -only-testing:TODOListMVVMTests \
+            -enableCodeCoverage YES \
+            -resultBundlePath /tmp/qa25-out/qa25.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "COVERAGE_TEST_MS=$((T1 - T0))"
+
+      - name: Parse coverage via xccov & test summary via xcresulttool
+        run: |
+          set -euo pipefail
+          xcrun xccov view --report --json /tmp/qa25-out/qa25.xcresult > /tmp/qa25-out/coverage.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/qa25-out/coverage.json") as f:
+              cov = json.load(f)
+          line_cov = cov.get("lineCoverage", 0.0)
+          targets = [t.get("name") for t in cov.get("targets", [])]
+          print(f"XCCOV_OK=YES LINE_COVERAGE={line_cov:.4f} TARGETS={targets}")
+          PY
+
+          xcrun xcresulttool version
+          xcrun xcresulttool get test-results summary --path /tmp/qa25-out/qa25.xcresult > /tmp/qa25-out/test-summary.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/qa25-out/test-summary.json") as f:
+              s = json.load(f)
+          print(f"XCRESULTTOOL_OK=YES RESULT={s.get('result')} PASSED={s.get('passedTests')} FAILED={s.get('failedTests')} TOTAL={s.get('totalTestCount')}")
+          PY
+
+          du -sh /tmp/qa25-out/qa25.xcresult
+
+      - name: Upload coverage JSON, screenshot & xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa25-coverage-snapshot-xcresult
+          path: /tmp/qa25-out
+          retention-days: 1
+
+      - name: Shutdown simulator
+        if: always()
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.sim_udid }}
+        run: |
+          xcrun simctl shutdown "${SIM_UDID}" || true
