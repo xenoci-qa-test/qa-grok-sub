@@ -1,0 +1,88 @@
+name: grok-heavy-120-simctl-defaults-and-universal-rosetta
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-defaults-and-container:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify simulator app defaults data container launch and screenshot
+        run: |
+          set -eu
+          RUNTIME=$(xcrun simctl list runtimes -j | jq -r '.runtimes[] | select(.isAvailable == true and (.identifier | contains("iOS"))) | .identifier' | sort | tail -n 1)
+          DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-18-Pro")) | .identifier' | head -n 1)
+          if [ -z "$DEVTYPE" ]; then
+            DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-17-Pro")) | .identifier' | head -n 1)
+          fi
+          UDID=$(xcrun simctl create "QA120-Def" "$DEVTYPE" "$RUNTIME")
+          trap 'xcrun simctl shutdown "$UDID" 2>/dev/null || true; xcrun simctl delete "$UDID" 2>/dev/null || true' EXIT
+
+          rm -rf /tmp/qa120-dd /tmp/qa120-out
+          mkdir -p /tmp/qa120-out
+
+          S_BLD=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/qa120-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E_BLD=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BUILD_MS=$((E_BLD - S_BLD))"
+
+          S_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          E_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((E_BOOT - S_BOOT))"
+
+          APP_PATH="/tmp/qa120-dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          DATA_DIR=$(xcrun simctl get_app_container "$UDID" com.example.TODOListMVVM data)
+          test -d "$DATA_DIR"
+          echo "DATA_CONTAINER_OK=YES"
+
+          xcrun simctl spawn "$UDID" defaults write com.example.TODOListMVVM qa120_flag -string "verified-120"
+          READ_VAL=$(xcrun simctl spawn "$UDID" defaults read com.example.TODOListMVVM qa120_flag)
+          echo "DEFAULTS_READ=$READ_VAL"
+          test "$READ_VAL" = "verified-120"
+
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM
+          sleep 2
+          xcrun simctl io "$UDID" screenshot /tmp/qa120-out/app.png
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM
+          echo "SCREENSHOT_BYTES=$(wc -c < /tmp/qa120-out/app.png | tr -d ' ')"
+          echo "HEAVY_120_SIM_OK=YES"
+
+  macos-universal-binary-and-rosetta:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Build arm64 and x86_64 universal fat binary and execute both slices
+        run: |
+          set -eu
+          rm -rf /tmp/qa120-uni
+          mkdir -p /tmp/qa120-uni
+          printf '#include <stdio.h>\n#include <sys/utsname.h>\nint main(){ struct utsname u; uname(&u); printf("ARCH=%%s SUM=%%d\\n", u.machine, 20 + 22); return 0; }\n' > /tmp/qa120-uni/main.c
+
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          clang -O2 -arch arm64 /tmp/qa120-uni/main.c -o /tmp/qa120-uni/bin_arm64
+          clang -O2 -arch x86_64 /tmp/qa120-uni/main.c -o /tmp/qa120-uni/bin_x86_64
+          lipo -create /tmp/qa120-uni/bin_arm64 /tmp/qa120-uni/bin_x86_64 -output /tmp/qa120-uni/bin_universal
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "UNIVERSAL_BUILD_MS=$((E1 - S1))"
+
+          lipo -info /tmp/qa120-uni/bin_universal
+          ARM_OUT=$(arch -arm64 /tmp/qa120-uni/bin_universal)
+          X86_OUT=$(arch -x86_64 /tmp/qa120-uni/bin_universal)
+          echo "ARM_SLICE_OUT=$ARM_OUT"
+          echo "X86_SLICE_OUT=$X86_OUT"
+          echo "$ARM_OUT" | grep -q "ARCH=arm64 SUM=42"
+          echo "$X86_OUT" | grep -q "ARCH=x86_64 SUM=42"
+          echo "HEAVY_120_UNIVERSAL_OK=YES"
