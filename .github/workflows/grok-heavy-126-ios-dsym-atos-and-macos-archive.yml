@@ -1,0 +1,145 @@
+name: grok-heavy-126-ios-dsym-atos-and-macos-archive
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-dsym-atos-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build iOS dSYM verify atos and run unit tests
+        run: |
+          set -eu
+          echo "DEFAULT_XCODE=$(xcode-select -p)"
+          XCRUN_ERR_FILE="/tmp/heavy126_xcrun_err.txt"
+          xcrun --version >/dev/null 2>"$XCRUN_ERR_FILE" || true
+          echo "FIRST_XCRUN_STDERR_BYTES=$(wc -c < "$XCRUN_ERR_FILE" | tr -d ' ')"
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+          xcodebuild -version
+
+          DERIVED="/tmp/heavy126_ios_dd"
+          XCRESULT="/tmp/heavy126_ios.xcresult"
+          rm -rf "$DERIVED" "$XCRESULT"
+
+          T0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -configuration Debug \
+            -derivedDataPath "$DERIVED" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy126_build.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_DSYM_BUILD_SEC=$((T1 - T0))"
+
+          APP_BIN="$DERIVED/Build/Products/Debug-iphonesimulator/TODOListMVVM.app/TODOListMVVM"
+          DSYM_BIN="$DERIVED/Build/Products/Debug-iphonesimulator/TODOListMVVM.app.dSYM/Contents/Resources/DWARF/TODOListMVVM"
+          test -f "$APP_BIN"
+          test -f "$DSYM_BIN"
+
+          APP_UUID=$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_BIN" | awk '{print $2}')
+          echo "APP_UUID=$APP_UUID"
+          echo "DSYM_UUID=$DSYM_UUID"
+          test -n "$APP_UUID"
+          test "$APP_UUID" = "$DSYM_UUID"
+
+          SYM_ADDR=$(nm -n "$APP_BIN" | awk '$2=="T" || $2=="t" {print $1; exit}')
+          echo "SYM_ADDR=0x$SYM_ADDR"
+          ATOS_OUT=$(atos -arch arm64 -o "$DSYM_BIN" "0x$SYM_ADDR")
+          echo "ATOS_OUT=$ATOS_OUT"
+          test -n "$ATOS_OUT"
+
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            (.devices | to_entries | map(select(.key | contains("iOS-27-2"))) | .[0].value // [])
+            + (.devices | to_entries | map(select(.key | contains("iOS"))) | map(.value[]) )
+            | map(select(.name | startswith("iPhone"))) | .[0].udid // empty
+          ')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID"
+
+          B0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          B1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((B1 - B0))"
+
+          U0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "$DERIVED" \
+            -resultBundlePath "$XCRESULT" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy126_test.log 2>&1
+          U1=$(date +%s)
+          echo "IOS_UNIT_TEST_SEC=$((U1 - U0))"
+
+          SUMMARY_JSON="/tmp/heavy126_summary.json"
+          xcrun xcresulttool get test-results summary --path "$XCRESULT" > "$SUMMARY_JSON"
+          echo "XCRESULT_RESULT=$(jq -r '.result // "unknown"' "$SUMMARY_JSON")"
+          echo "XCRESULT_PASSED=$(jq -r '.passedTests // 0' "$SUMMARY_JSON")"
+          echo "XCRESULT_FAILED=$(jq -r '.failedTests // 0' "$SUMMARY_JSON")"
+
+          xcrun simctl shutdown "$UDID" || true
+          echo "ORPHAN_IBTOOLD=$(pgrep -c ibtoold || true)"
+          echo "HEAVY_126_IOS_DSYM_OK=YES"
+
+  macos-archive-plistbuddy-and-ditto:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample verify PlistBuddy and ditto roundtrip
+        run: |
+          set -eu
+          ARCHIVE="/tmp/heavy126_MacSample.xcarchive"
+          ZIP="/tmp/heavy126_MacSample.zip"
+          OUT="/tmp/heavy126_unzipped"
+          rm -rf "$ARCHIVE" "$ZIP" "$OUT"
+          mkdir -p "$OUT"
+
+          A0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCHIVE" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy126_archive.log 2>&1
+          A1=$(date +%s)
+          echo "MACOS_ARCHIVE_SEC=$((A1 - A0))"
+
+          APP="$ARCHIVE/Products/Applications/MacSample.app"
+          test -d "$APP"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")
+          ARCHIVE_BID=$(/usr/libexec/PlistBuddy -c "Print :ApplicationProperties:CFBundleIdentifier" "$ARCHIVE/Info.plist")
+          echo "BUNDLE_ID=$BUNDLE_ID"
+          echo "ARCHIVE_BID=$ARCHIVE_BID"
+          test "$BUNDLE_ID" = "dev.example.MacSample"
+          test "$ARCHIVE_BID" = "dev.example.MacSample"
+
+          ORIG_SHA=$(shasum -a 256 "$APP/Contents/MacOS/MacSample" | awk '{print $1}')
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+          ZIP_BYTES=$(wc -c < "$ZIP" | tr -d ' ')
+          echo "DITTO_ZIP_BYTES=$ZIP_BYTES"
+          ditto -x -k "$ZIP" "$OUT"
+          UNZIP_SHA=$(shasum -a 256 "$OUT/MacSample.app/Contents/MacOS/MacSample" | awk '{print $1}')
+          echo "ORIG_SHA=$ORIG_SHA"
+          echo "UNZIP_SHA=$UNZIP_SHA"
+          test "$ORIG_SHA" = "$UNZIP_SHA"
+
+          echo "heavy-126 macOS archive and ditto OK ($ZIP_BYTES bytes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_126_MACOS_ARCHIVE_OK=YES"
