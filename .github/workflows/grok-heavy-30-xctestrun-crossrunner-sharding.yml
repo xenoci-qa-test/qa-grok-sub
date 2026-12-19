@@ -1,0 +1,92 @@
+name: grok-heavy-30-xctestrun-crossrunner-sharding
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-for-testing:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build for testing & package xctestrun bundle
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa30-dd /tmp/qa30-bundle
+          mkdir -p /tmp/qa30-bundle
+
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath /tmp/qa30-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "BUILD_FOR_TESTING_MS=$((T1 - T0))"
+
+          ls -la /tmp/qa30-dd/Build/Products
+          tar -cf /tmp/qa30-bundle/products.tar -C /tmp/qa30-dd/Build Products
+          ls -lh /tmp/qa30-bundle/products.tar
+          shasum -a 256 /tmp/qa30-bundle/products.tar
+
+      - name: Upload xctestrun products tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa30-xctestrun-products
+          path: /tmp/qa30-bundle/products.tar
+          retention-days: 1
+
+  test-shard:
+    needs: build-for-testing
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard-1, shard-2]
+    steps:
+      - name: Download xctestrun products tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: qa30-xctestrun-products
+          path: /tmp/qa30-in
+
+      - name: Run test-without-building on fresh iOS Simulator
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa30-run
+          mkdir -p /tmp/qa30-run/Build
+          shasum -a 256 /tmp/qa30-in/products.tar
+          tar -xf /tmp/qa30-in/products.tar -C /tmp/qa30-run/Build
+
+          XCTESTRUN="$(find /tmp/qa30-run/Build/Products -maxdepth 1 -name '*.xctestrun' | head -n 1)"
+          echo "SHARD=${SHARD} XCTESTRUN=${XCTESTRUN}"
+          test -f "${XCTESTRUN}"
+
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          ios_runtimes = sorted([k for k in data["devices"].keys() if "iOS" in k], reverse=True)
+          for rt in ios_runtimes:
+              for d in data["devices"][rt]:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          echo "SHARD=${SHARD} SIM_UDID=${SIM_UDID}"
+
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcodebuild test-without-building \
+            -xctestrun "${XCTESTRUN}" \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SHARD=${SHARD} TEST_WITHOUT_BUILDING_MS=$((T1 - T0)) SHARD_OK=YES"
