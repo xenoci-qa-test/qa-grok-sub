@@ -1,0 +1,69 @@
+name: grok-heavy-160-ios-sim-log-sips-and-macos-pkg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-launch-log-and-sips:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 launch app capture unified log and screenshot
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17") | .udid' | sed -n '1p')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcodebuild -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath /tmp/h160_dd build > /tmp/h160_build.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T3=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T3 - T2))"
+          APP_PATH="/tmp/h160_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          sleep 2
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/h160_shot.png
+          SHOT_BYTES=$(stat -f%z /tmp/h160_shot.png)
+          echo "SHOT_BYTES=$SHOT_BYTES"
+          test "$SHOT_BYTES" -gt 1000
+          sips -g pixelWidth -g pixelHeight /tmp/h160_shot.png
+          LOG_LINES=$(xcrun simctl spawn "$SIM_UDID" log show --last 2m --predicate 'process == "TODOListMVVM"' --style compact 2>/dev/null | wc -l | tr -d ' ')
+          echo "SIM_LOG_LINES=$LOG_LINES"
+          xcrun simctl terminate "$SIM_UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_160_IOS_SIM_OK=YES"
+
+  macos-signed-app-and-productbuild-pkg:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sign MacSample and verify productbuild pkg roundtrip
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h160_mac_dd CODE_SIGNING_ALLOWED=NO build > /tmp/h160_mac.log 2>&1
+          T1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((T1 - T0))"
+          APP_SRC="/tmp/h160_mac_dd/Build/Products/Release/MacSample.app"
+          rm -rf /tmp/h160_pkg /tmp/h160_expand
+          mkdir -p /tmp/h160_pkg/root/Applications
+          cp -R "$APP_SRC" /tmp/h160_pkg/root/Applications/MacSample.app
+          codesign --force --deep --sign - --options runtime /tmp/h160_pkg/root/Applications/MacSample.app
+          codesign --verify --deep --strict /tmp/h160_pkg/root/Applications/MacSample.app
+          pkgbuild --root /tmp/h160_pkg/root --identifier dev.example.MacSample.pkg --version 1.0.160 --install-location / /tmp/h160_pkg/component.pkg
+          productbuild --package /tmp/h160_pkg/component.pkg /tmp/h160_pkg/MacSample-dist.pkg
+          DIST_BYTES=$(stat -f%z /tmp/h160_pkg/MacSample-dist.pkg)
+          echo "DIST_PKG_BYTES=$DIST_BYTES"
+          pkgutil --expand-full /tmp/h160_pkg/MacSample-dist.pkg /tmp/h160_expand
+          ORIG_SHA=$(shasum -a 256 /tmp/h160_pkg/root/Applications/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          EXP_SHA=$(shasum -a 256 /tmp/h160_expand/component.pkg/Payload/Applications/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          echo "PKG_SHA_MATCH=$( [ "$ORIG_SHA" = "$EXP_SHA" ] && echo YES || echo NO )"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          echo "HEAVY_160_MACOS_PKG_OK=YES"
