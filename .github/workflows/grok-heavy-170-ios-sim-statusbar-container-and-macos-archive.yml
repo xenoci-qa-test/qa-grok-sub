@@ -1,0 +1,94 @@
+name: grok-heavy-170-ios-sim-statusbar-container-and-macos-archive
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-statusbar-and-container:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build install override status bar and verify container IO on iPhone 17
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name=="iPhone 17")][0].udid')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Debug \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h170_ios_dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T3=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T3 - T2))"
+          APP_PATH="/tmp/h170_ios_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP_PATH"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl status_bar "$SIM_UDID" override --time "09:41" --batteryState charged --batteryLevel 100
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          sleep 2
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/h170_sb.png
+          SB_BYTES=$(stat -f%z /tmp/h170_sb.png)
+          echo "SB_SHOT_BYTES=$SB_BYTES"
+          test "$SB_BYTES" -gt 10000
+          xcrun simctl status_bar "$SIM_UDID" clear
+          DATA_DIR=$(xcrun simctl get_app_container "$SIM_UDID" com.example.TODOListMVVM data)
+          echo "DATA_DIR=$DATA_DIR"
+          test -d "$DATA_DIR"
+          mkdir -p "$DATA_DIR/Documents"
+          printf '%s\n' 'H170_CONTAINER_OK' > "$DATA_DIR/Documents/h170.txt"
+          MARKER=$(cat "$DATA_DIR/Documents/h170.txt")
+          test "$MARKER" = "H170_CONTAINER_OK"
+          echo "CONTAINER_IO_OK=YES"
+          xcrun simctl terminate "$SIM_UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_170_IOS_OK=YES"
+
+  macos-xcode-drift-and-archive:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Check Xcode 26.6 availability archive MacSample and audit dSYM
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            echo "XCODE_266_PRESENT=YES"
+          else
+            echo "XCODE_266_PRESENT=NO"
+          fi
+          ls -d /Applications/Xcode*.app
+          xcodebuild -version
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -archivePath /tmp/h170_mac.xcarchive \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          echo "MAC_ARCHIVE_SEC=$((T1 - T0))"
+          APP="/tmp/h170_mac.xcarchive/Products/Applications/MacSample.app"
+          DSYM="/tmp/h170_mac.xcarchive/dSYMs/MacSample.app.dSYM"
+          test -d "$APP"
+          test -d "$DSYM"
+          BIN_UUID=$(dwarfdump --uuid "$APP/Contents/MacOS/MacSample" | awk '{print $2}' | sort | tr '\n' ',')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM" | awk '{print $2}' | sort | tr '\n' ',')
+          echo "BIN_UUID=$BIN_UUID"
+          echo "DSYM_UUID=$DSYM_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          echo "HEAVY_170_ARCHIVE_OK=YES"
