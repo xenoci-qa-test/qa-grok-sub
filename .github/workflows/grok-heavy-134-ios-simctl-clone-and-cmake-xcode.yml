@@ -1,0 +1,99 @@
+name: grok-heavy-134-ios-simctl-clone-and-cmake-xcode
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-clone-isolated-test:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone simulator boot run unit tests and delete clone
+        run: |
+          set -eu
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+
+          BASE_UDID=$(xcrun simctl list devices available -j | jq -r '
+            (.devices | to_entries | map(select(.key | contains("iOS-27-2"))) | .[0].value // [])
+            + (.devices | to_entries | map(select(.key | contains("iOS"))) | map(.value[]) )
+            | map(select(.name | startswith("iPhone"))) | .[0].udid // empty
+          ')
+          echo "BASE_UDID=$BASE_UDID"
+          test -n "$BASE_UDID"
+
+          CLONE_UDID=$(xcrun simctl clone "$BASE_UDID" "Heavy134Clone-${GITHUB_RUN_ID}")
+          echo "CLONE_UDID=$CLONE_UDID"
+          test -n "$CLONE_UDID"
+          cleanup() {
+            xcrun simctl shutdown "$CLONE_UDID" >/dev/null 2>&1 || true
+            xcrun simctl delete "$CLONE_UDID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          S0=$(date +%s)
+          xcrun simctl boot "$CLONE_UDID" || true
+          xcrun simctl bootstatus "$CLONE_UDID" -b
+          S1=$(date +%s)
+          echo "CLONE_BOOT_SEC=$((S1 - S0))"
+
+          DERIVED="/tmp/heavy134_ios_dd"
+          rm -rf "$DERIVED"
+          T0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$CLONE_UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy134_test.log 2>&1
+          T1=$(date +%s)
+          echo "CLONE_TEST_SEC=$((T1 - T0))"
+
+          ORPHAN_IBTOOLD=$(pgrep ibtoold 2>/dev/null | wc -l | tr -d ' ')
+          echo "ORPHAN_IBTOOLD=$ORPHAN_IBTOOLD"
+          echo "HEAVY_134_CLONE_SIM_OK=YES"
+
+  macos-cmake-xcode-generator:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate Xcode project with CMake and build C++20 binary
+        run: |
+          set -eu
+          WORK="/tmp/heavy134_cmake"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          printf 'cmake_minimum_required(VERSION 3.20)\nproject(Heavy134 LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 20)\nadd_executable(heavy134_cli main.cpp)\n' > "$WORK/CMakeLists.txt"
+          printf '#include <iostream>\n#include <numeric>\n#include <vector>\nint main(){std::vector<int> v{1,2,3,4,5,6,7,8,9,10};int s=std::accumulate(v.begin(),v.end(),0);std::cout<<"HEAVY_134_CMAKE_XCODE_SUM="<<s<<std::endl;return s==55?0:1;}\n' > "$WORK/main.cpp"
+
+          G0=$(date +%s)
+          cmake -S "$WORK" -B "$WORK/build" -G Xcode >/tmp/heavy134_cmake_gen.log 2>&1
+          G1=$(date +%s)
+          echo "CMAKE_GEN_SEC=$((G1 - G0))"
+
+          B0=$(date +%s)
+          xcodebuild \
+            -project "$WORK/build/Heavy134.xcodeproj" \
+            -scheme heavy134_cli \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy134_cmake_build.log 2>&1
+          B1=$(date +%s)
+          echo "CMAKE_XCODEBUILD_SEC=$((B1 - B0))"
+
+          BIN="$WORK/build/Release/heavy134_cli"
+          test -x "$BIN"
+          "$BIN"
+
+          echo "heavy-134 CMake -G Xcode and simctl clone OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_134_CMAKE_XCODE_OK=YES"
