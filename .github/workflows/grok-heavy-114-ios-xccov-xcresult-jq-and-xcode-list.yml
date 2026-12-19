@@ -1,0 +1,93 @@
+name: grok-heavy-114-ios-xccov-xcresult-jq-and-xcode-list
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xccov-xcresult-jq:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run iOS unit tests with code coverage and parse xccov and xcresulttool JSON
+        run: |
+          set -eu
+          RUNTIME=$(xcrun simctl list runtimes -j | jq -r '.runtimes[] | select(.isAvailable == true and (.identifier | contains("iOS"))) | .identifier' | sort | tail -n 1)
+          DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-18-Pro")) | .identifier' | head -n 1)
+          if [ -z "$DEVTYPE" ]; then
+            DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-17-Pro")) | .identifier' | head -n 1)
+          fi
+          echo "SIM_RUNTIME=$RUNTIME"
+          echo "SIM_DEVTYPE=$DEVTYPE"
+
+          UDID=$(xcrun simctl create "QA114-iPhone" "$DEVTYPE" "$RUNTIME")
+          trap 'xcrun simctl shutdown "$UDID" 2>/dev/null || true; xcrun simctl delete "$UDID" 2>/dev/null || true' EXIT
+
+          S_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          E_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((E_BOOT - S_BOOT))"
+
+          rm -rf /tmp/qa114-result.xcresult /tmp/qa114-out
+          mkdir -p /tmp/qa114-out
+
+          S_TEST=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMTests \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            -resultBundlePath /tmp/qa114-result.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          E_TEST=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_XCCOV_TEST_MS=$((E_TEST - S_TEST))"
+
+          xcrun xccov view --report --json /tmp/qa114-result.xcresult > /tmp/qa114-out/xccov.json
+          xcrun xcresulttool get test-results summary --path /tmp/qa114-result.xcresult > /tmp/qa114-out/summary.json
+          echo "XCCOV_BYTES=$(wc -c < /tmp/qa114-out/xccov.json | tr -d ' ')"
+          echo "XCCOV_LINE_COV=$(jq -r '.lineCoverage' /tmp/qa114-out/xccov.json)"
+          echo "XCCOV_TARGETS=$(jq -r '.targets | length' /tmp/qa114-out/xccov.json)"
+          echo "XCRESULT_PASSED=$(jq -r '.passedTests' /tmp/qa114-out/summary.json)"
+          echo "XCRESULT_FAILED=$(jq -r '.failedTests' /tmp/qa114-out/summary.json)"
+          echo "HEAVY_114_XCCOV_OK=YES"
+
+      - name: Upload coverage and summary JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-114-xccov-json
+          path: /tmp/qa114-out
+          retention-days: 1
+
+  macos-release-and-xcode-list:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample Release and audit Xcode list and plist JSON
+        run: |
+          set -eu
+          echo "XCODE_APPS_COUNT=$(ls -d /Applications/Xcode*.app 2>/dev/null | wc -l | tr -d ' ')"
+          ls -d /Applications/Xcode*.app | sort
+          rm -rf /tmp/qa114-mac-dd
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa114-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MAC_RELEASE_BUILD_MS=$((E1 - S1))"
+          APP_PATH="/tmp/qa114-mac-dd/Build/Products/Release/MacSample.app"
+          test -d "$APP_PATH"
+          plutil -convert json -o /tmp/qa114-info.json "$APP_PATH/Contents/Info.plist"
+          echo "MAC_BUNDLE_ID=$(jq -r '.CFBundleIdentifier' /tmp/qa114-info.json)"
+          file "$APP_PATH/Contents/MacOS/MacSample"
+          echo "HEAVY_114_MAC_OK=YES"
