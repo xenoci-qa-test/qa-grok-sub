@@ -1,0 +1,68 @@
+name: grok-heavy-55-xcode-incremental-dd-xcloc
+
+on:
+  workflow_dispatch:
+
+jobs:
+  xcode-incremental-dd-xcloc:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Measure cold, 1-file incremental, and no-op xcodebuild on .xenoci-disk DerivedData
+        run: |
+          set -euo pipefail
+          DD="$GITHUB_WORKSPACE/.qa55-dd"
+          rm -rf "$DD"
+
+          run_build() {
+            xcodebuild \
+              -project TODOListMVVM.xcodeproj \
+              -scheme TODOListMVVM \
+              -sdk iphonesimulator \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "$DD" \
+              CODE_SIGNING_ALLOWED=NO \
+              build >/tmp/qa55-build.log 2>&1
+          }
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          run_build
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "COLD_BUILD_MS=$((T1 - T0))"
+
+          SWIFT_FILE="$(find . -maxdepth 4 -name '*.swift' -not -path './.qa55-dd/*' | head -n 1)"
+          echo "TOUCHED_FILE=$SWIFT_FILE"
+          printf '\n// qa55 incremental touch\n' >> "$SWIFT_FILE"
+
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          run_build
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "WARM_INCREMENTAL_MS=$((T3 - T2))"
+
+          T4=$(python3 -c 'import time; print(int(time.time()*1000))')
+          run_build
+          T5=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "NOOP_REBUILD_MS=$((T5 - T4))"
+
+          git checkout -- "$SWIFT_FILE"
+          rm -rf "$DD"
+          echo "INCREMENTAL_BENCH_OK=YES"
+
+      - name: Export localizations (.xcloc) via xcodebuild -exportLocalizations
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa55-xcloc
+          mkdir -p /tmp/qa55-xcloc
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project TODOListMVVM.xcodeproj \
+            -exportLocalizations \
+            -localizationPath /tmp/qa55-xcloc \
+            -exportLanguage en >/tmp/qa55-xcloc.log 2>&1
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "XCLOC_EXPORT_MS=$((T1 - T0))"
+          find /tmp/qa55-xcloc -maxdepth 3 | head -n 20
+          test -d /tmp/qa55-xcloc/en.xcloc
+          echo "XCLOC_EXPORT_OK=YES"
