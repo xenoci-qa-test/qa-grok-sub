@@ -1,0 +1,66 @@
+name: grok-heavy-23-xcode26-unicode
+
+on:
+  workflow_dispatch:
+
+jobs:
+  xcode26-and-unicode:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build macOS app & iOS simulator app with Xcode 26.6
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          rm -rf /tmp/qa23-dd-mac /tmp/qa23-dd-ios
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath /tmp/qa23-dd-mac \
+            CODE_SIGNING_ALLOWED=NO | xcbeautify
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "XCODE26_MACAPP_BUILD_MS=$((T1 - T0))"
+
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath /tmp/qa23-dd-ios \
+            CODE_SIGNING_ALLOWED=NO | xcbeautify
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "XCODE26_IOS_SIM_BUILD_MS=$((T3 - T2))"
+
+      - name: Locale + Unicode/Korean/Space filename check
+        run: |
+          set -euo pipefail
+          echo "LANG=${LANG:-UNSET} LC_ALL=${LC_ALL:-UNSET}"
+          locale || true
+          rm -rf "/tmp/qa23-unicode"
+          mkdir -p "/tmp/qa23-unicode/테스트 리포트 2026"
+          echo "한글 UTF-8 내용 확인 OK" > "/tmp/qa23-unicode/테스트 리포트 2026/한글 결과 파일.txt"
+          ls -la "/tmp/qa23-unicode/테스트 리포트 2026"
+          python3 -c '
+          p = "/tmp/qa23-unicode/테스트 리포트 2026/한글 결과 파일.txt"
+          txt = open(p, encoding="utf-8").read().strip()
+          assert txt == "한글 UTF-8 내용 확인 OK", txt
+          print("UNICODE_IO_OK=YES")
+          '
+
+      - name: Upload Unicode artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa23-unicode-report
+          path: /tmp/qa23-unicode
+          retention-days: 1
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf /tmp/qa23-dd-mac /tmp/qa23-dd-ios /tmp/qa23-unicode
