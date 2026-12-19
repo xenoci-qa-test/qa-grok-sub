@@ -1,0 +1,61 @@
+name: grok-heavy-164-ios-twb-xcbeautify-and-xcode266
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-bft-twb-and-xcbeautify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for testing and test without building via xcbeautify
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17") | .udid' | sed -n '1p')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          rm -rf /tmp/h164_dd /tmp/h164_twb.xcresult
+          T0=$(date +%s)
+          xcodebuild -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath /tmp/h164_dd build-for-testing | xcbeautify > /tmp/h164_bft_pretty.log
+          T1=$(date +%s)
+          echo "IOS_BFT_SEC=$((T1 - T0))"
+          echo "BFT_PRETTY_LINES=$(wc -l < /tmp/h164_bft_pretty.log | tr -d ' ')"
+          XCTESTRUN=$(find /tmp/h164_dd/Build/Products -name '*.xctestrun' | sed -n '1p')
+          echo "XCTESTRUN=$XCTESTRUN"
+          test -n "$XCTESTRUN"
+          T2=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T3=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T3 - T2))"
+          T4=$(date +%s)
+          xcodebuild test-without-building -xctestrun "$XCTESTRUN" -destination "id=$SIM_UDID" -only-testing:TODOListMVVMTests -parallel-testing-enabled NO -resultBundlePath /tmp/h164_twb.xcresult | xcbeautify > /tmp/h164_twb_pretty.log
+          T5=$(date +%s)
+          echo "IOS_TWB_SEC=$((T5 - T4))"
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h164_twb.xcresult)
+          echo "$SUMMARY_JSON" | jq -r '"XCRESULT_RESULT=" + .result + " PASSED=" + (.passedTests|tostring) + " FAILED=" + (.failedTests|tostring)'
+          test "$(echo "$SUMMARY_JSON" | jq -r '.result')" = "Passed"
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_164_TWB_OK=YES"
+
+  macos-xcode266-and-ci-tools:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MacSample with Xcode 26.6 and check CI tools
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          T0=$(date +%s)
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h164_mac_dd CODE_SIGNING_ALLOWED=NO build | xcbeautify > /tmp/h164_mac_pretty.log
+          T1=$(date +%s)
+          echo "XCODE266_MAC_BUILD_SEC=$((T1 - T0))"
+          echo "MAC_PRETTY_LINES=$(wc -l < /tmp/h164_mac_pretty.log | tr -d ' ')"
+          SL_LINES=$(swiftlint lint --quiet 2>/dev/null | wc -l | tr -d ' ' || true)
+          echo "SWIFTLINT_LINES=$SL_LINES"
+          echo "TUIST_VER=$(tuist version)"
+          echo "POD_VER=$(pod --version)"
+          echo "HEAVY_164_XCODE266_OK=YES"
