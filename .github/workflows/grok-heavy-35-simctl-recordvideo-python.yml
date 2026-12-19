@@ -1,0 +1,73 @@
+name: grok-heavy-35-simctl-recordvideo-python
+
+on:
+  workflow_dispatch:
+
+jobs:
+  simctl-recordvideo-diag:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Boot iOS Simulator & test simctl recordVideo via Python Popen + SIGINT
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa35-out
+          mkdir -p /tmp/qa35-out
+
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["/usr/bin/xcrun", "simctl", "list", "devices", "available", "-j"]))
+          ios_runtimes = sorted([k for k in data["devices"].keys() if "iOS" in k], reverse=True)
+          for rt in ios_runtimes:
+              for d in data["devices"][rt]:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          echo "SIM_UDID=${SIM_UDID}"
+
+          TB0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          /usr/bin/xcrun simctl boot "${SIM_UDID}" || true
+          /usr/bin/xcrun simctl bootstatus "${SIM_UDID}" -b
+          TB1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIM_BOOT_MS=$((TB1 - TB0))"
+
+          SIM_UDID="${SIM_UDID}" python3 - <<'PY'
+          import os, signal, subprocess, time
+          udid = os.environ["SIM_UDID"]
+          out_mp4 = "/tmp/qa35-out/sim-rec.mp4"
+          cmd = ["/usr/bin/xcrun", "simctl", "io", udid, "recordVideo", "--codec=h264", "--force", out_mp4]
+          t0 = time.monotonic()
+          p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          time.sleep(3.5)
+          p.send_signal(signal.SIGINT)
+          try:
+              out, _ = p.communicate(timeout=15)
+              print(f"REC_FINISHED RC={p.returncode} ELAPSED_S={time.monotonic()-t0:.2f}")
+              print(out)
+          except subprocess.TimeoutExpired:
+              p.kill()
+              out, _ = p.communicate()
+              print(f"REC_TIMED_OUT_15S ELAPSED_S={time.monotonic()-t0:.2f}")
+              print(out)
+          PY
+
+          ls -lh /tmp/qa35-out/ || true
+          if [ -s /tmp/qa35-out/sim-rec.mp4 ]; then
+            file /tmp/qa35-out/sim-rec.mp4
+            echo "RECORD_VIDEO_MP4_OK=YES"
+          else
+            echo "RECORD_VIDEO_MP4_OK=NO"
+          fi
+          /usr/bin/xcrun simctl shutdown "${SIM_UDID}" || true
+
+      - name: Upload recorded MP4 if present
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa35-sim-video
+          path: /tmp/qa35-out/sim-rec.mp4
+          if-no-files-found: ignore
+          retention-days: 1
