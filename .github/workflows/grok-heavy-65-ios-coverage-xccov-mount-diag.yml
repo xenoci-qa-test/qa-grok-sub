@@ -1,0 +1,61 @@
+name: grok-heavy-65-ios-coverage-xccov-mount-diag
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-coverage-and-mount-diag:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Diagnose sticky disk and mount paths
+        run: |
+          echo "PWD_L=$(pwd -L)"
+          echo "PWD_P=$(pwd -P)"
+          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
+          ls -ld /Users/admin/actions-runner/_work /Users/admin/.xenoci-disk /Volumes/xenocisticky 2>&1 || true
+          df -h / /Users/admin/.xenoci-disk /Volumes/xenocisticky 2>&1 || true
+          mount | grep -E 'xenoci|virtio|apfs|Volumes' || true
+
+      - name: Run iOS unit tests with code coverage and extract xccov report
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ios=[(k,v) for k,v in d.items() if 'iOS' in k]; ios.sort(reverse=True); picks=[x['udid'] for _,v in ios for x in v if 'iPhone' in x.get('name','') and x.get('isAvailable')]; print(picks[0] if picks else '')")
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+
+          rm -rf "$PWD/cov.xcresult" "$PWD/cov-out"
+          mkdir -p "$PWD/cov-out"
+
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMTests \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -enableCodeCoverage YES \
+            -resultBundlePath "$PWD/cov.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "COV_TEST_MS=$((T1 - T0))"
+
+          xcrun xccov view --report --json "$PWD/cov.xcresult" > "$PWD/cov-out/coverage.json"
+          python3 -c "import json; d=json.load(open('cov-out/coverage.json')); print('XCCOV_LINE_COV=' + str(round(d.get('lineCoverage',0)*100, 2)) + '%'); print('XCCOV_EXEC_LINES=' + str(d.get('executableLines',0))); print('XCCOV_COVERED_LINES=' + str(d.get('coveredLines',0))); print('XCCOV_TARGETS=' + str(len(d.get('targets',[]))))"
+
+          if xcrun xcresulttool get test-results summary --path "$PWD/cov.xcresult" > "$PWD/cov-out/test-summary.json" 2>"$PWD/cov-out/xcresulttool.err"; then
+            echo "XCRESULT_SUMMARY_OK=YES"
+            python3 -c "import json; d=json.load(open('cov-out/test-summary.json')); print('SUMMARY_PASSED=' + str(d.get('passedTests','?')) + ' FAILED=' + str(d.get('failedTests','?')) + ' RESULT=' + str(d.get('result','?')))"
+          else
+            echo "XCRESULT_SUMMARY_OK=NO"
+            cat "$PWD/cov-out/xcresulttool.err" || true
+          fi
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-65-ios-coverage
+          path: cov-out/
+          retention-days: 1
