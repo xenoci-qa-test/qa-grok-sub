@@ -1,0 +1,96 @@
+name: grok-heavy-106-macos-hardened-runtime-and-xcode-docbuild
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-hardened-runtime-and-ditto:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample sign with Hardened Runtime and verify ditto roundtrip
+        run: |
+          set -eu
+          mkdir -p /tmp/qa106-mac/unzipped
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa106-mac/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 25
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MACSAMPLE_BUILD_MS=$((E1 - S1))"
+
+          APP="/tmp/qa106-mac/dd/Build/Products/Release/MacSample.app"
+          test -d "$APP"
+
+          printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><false/><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>\n' > /tmp/qa106-mac/entitlements.plist
+          plutil -lint /tmp/qa106-mac/entitlements.plist
+
+          codesign --force --deep --options runtime --entitlements /tmp/qa106-mac/entitlements.plist --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dvv "$APP" 2>&1 | grep -E 'Format=|CodeDirectory|flags=' || true
+          codesign -d --entitlements :- "$APP" 2>/dev/null | grep -q "com.apple.security.cs.allow-jit"
+          echo "HARDENED_RUNTIME_ENTITLEMENTS_OK=YES"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" /tmp/qa106-mac/MacSample-signed.zip
+          echo "DITTO_ZIP_BYTES=$(stat -f%z /tmp/qa106-mac/MacSample-signed.zip)"
+
+          ditto -x -k /tmp/qa106-mac/MacSample-signed.zip /tmp/qa106-mac/unzipped
+          codesign --verify --deep --strict --verbose=2 /tmp/qa106-mac/unzipped/MacSample.app
+          echo "DITTO_ROUNDTRIP_VERIFY_OK=YES"
+          echo "HEAVY_106_MACOS_SIGN_OK=YES"
+
+      - name: Upload signed MacSample zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-106-macsample-signed
+          path: /tmp/qa106-mac/MacSample-signed.zip
+          retention-days: 1
+
+  ios-docbuild-and-asset-compile:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run xcodebuild docbuild and direct actool compilation
+        run: |
+          set -eu
+          mkdir -p /tmp/qa106-doc/actool-out
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild docbuild \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath /tmp/qa106-doc/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 25
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "DOCBUILD_MS=$((E1 - S1))"
+
+          DOCC_COUNT=$(find /tmp/qa106-doc/dd -name "*.doccarchive" | wc -l | tr -d ' ')
+          echo "DOCCARCHIVE_COUNT=$DOCC_COUNT"
+          test "$DOCC_COUNT" -ge 1
+          DOCC_PATH=$(find /tmp/qa106-doc/dd -name "*.doccarchive" | head -n 1)
+          echo "DOCCARCHIVE_PATH=$DOCC_PATH"
+          echo "DOCCARCHIVE_FILES=$(find "$DOCC_PATH" -type f | wc -l | tr -d ' ')"
+
+          ASSETS_DIR=$(find . -maxdepth 4 -name "Assets.xcassets" | head -n 1)
+          echo "ASSETS_DIR=${ASSETS_DIR:-NONE}"
+          if [ -n "${ASSETS_DIR:-}" ]; then
+            xcrun actool "$ASSETS_DIR" \
+              --platform iphonesimulator \
+              --minimum-deployment-target 16.0 \
+              --compile /tmp/qa106-doc/actool-out \
+              --output-format human-readable-text
+            echo "ACTOOL_OUT_FILES=$(ls -1 /tmp/qa106-doc/actool-out | wc -l | tr -d ' ')"
+            echo "ACTOOL_OK=YES"
+          fi
+          echo "HEAVY_106_DOCBUILD_OK=YES"
