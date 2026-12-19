@@ -1,0 +1,37 @@
+name: grok-heavy-11-xcode-wrapper-check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  wrapper-and-compcache:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test xcodebuild -list -json stdout purity
+        run: |
+          set -euo pipefail
+          which xcodebuild
+          xcodebuild -project TODOListMVVM.xcodeproj -list -json > list.stdout 2> list.stderr || true
+          echo "=== STDOUT HEAD ==="
+          head -n 5 list.stdout
+          echo "=== STDERR HEAD ==="
+          head -n 5 list.stderr
+          if python3 -m json.tool list.stdout >/dev/null 2>&1; then
+            echo "XCODEBUILD_LIST_JSON_STDOUT=VALID"
+          else
+            echo "XCODEBUILD_LIST_JSON_STDOUT=CORRUPTED"
+          fi
+      - name: Run standard xcodebuild build and check compilation cache
+        run: |
+          set -euo pipefail
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "STD_BUILD_MS=$((t1 - t0))"
