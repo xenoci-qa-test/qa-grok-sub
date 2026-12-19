@@ -1,0 +1,106 @@
+name: grok-heavy-176-ios-sim-appearance-uitest-and-macos-pkg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-darkmode-and-uitest:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 dark mode screenshot and unit plus UI tests
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; c=[x["udid"] for r,xs in d.items() if "iOS" in r for x in xs if x["name"]=="iPhone 17"]; print(c[0] if c else "")')
+          test -n "$UDID"
+          printf '%s\n' "SIM_UDID=$UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl io "$UDID" screenshot /tmp/h176_dark.png
+          DARK_BYTES=$(stat -f%z /tmp/h176_dark.png)
+          printf '%s\n' "DARK_SHOT_BYTES=$DARK_BYTES"
+          test "$DARK_BYTES" -gt 10000
+          xcrun simctl ui "$UDID" appearance light
+          rm -rf /tmp/h176_ios.xcresult
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            -only-testing:TODOListMVVMTests \
+            -only-testing:TODOListMVVMUITests \
+            -resultBundlePath /tmp/h176_ios.xcresult \
+            -quiet
+          T3=$(date +%s)
+          printf '%s\n' "IOS_TEST_SEC=$((T3 - T2))"
+          SUMMARY=$(xcrun xcresulttool get test-results summary --path /tmp/h176_ios.xcresult | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s.get("passedTests",-1); f=s.get("failedTests",-1); print("IOS_PASSED=" + str(p) + " IOS_FAILED=" + str(f)); sys.exit(0 if (p>=4 and f==0) else 1)')
+          printf '%s\n' "$SUMMARY"
+          printf '%s\n' "HEAVY_176_IOS_OK=YES"
+
+      - name: Upload iOS xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h176-ios-dark-xcresult
+          path: /tmp/h176_ios.xcresult
+
+  macos-archive-pkgbuild-and-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample build pkg and verify payload and dSYM
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h176_mac.xcarchive /tmp/MacSample-h176.pkg /tmp/h176_pkg_expanded
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath /tmp/h176_mac.xcarchive \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            -quiet
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((T1 - T0))"
+          APP_PATH="/tmp/h176_mac.xcarchive/Products/Applications/MacSample.app"
+          DSYM_PATH="/tmp/h176_mac.xcarchive/dSYMs/MacSample.app.dSYM"
+          test -d "$APP_PATH"
+          test -d "$DSYM_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          BIN_UUID=$(dwarfdump --uuid "$APP_PATH/Contents/MacOS/MacSample" | awk '{print $2}' | sort | tr '\n' ',')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}' | sort | tr '\n' ',')
+          printf '%s\n' "BIN_UUID=$BIN_UUID"
+          printf '%s\n' "DSYM_UUID=$DSYM_UUID"
+          test -n "$BIN_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          T2=$(date +%s)
+          pkgbuild --component "$APP_PATH" --install-location /Applications /tmp/MacSample-h176.pkg
+          T3=$(date +%s)
+          PKG_BYTES=$(stat -f%z /tmp/MacSample-h176.pkg)
+          printf '%s\n' "PKG_BUILD_SEC=$((T3 - T2))"
+          printf '%s\n' "PKG_BYTES=$PKG_BYTES"
+          test "$PKG_BYTES" -gt 10000
+          pkgutil --expand-full /tmp/MacSample-h176.pkg /tmp/h176_pkg_expanded
+          ORIG_SHA=$(shasum -a 256 "$APP_PATH/Contents/MacOS/MacSample" | awk '{print $1}')
+          EXP_SHA=$(shasum -a 256 /tmp/h176_pkg_expanded/Payload/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "EXP_SHA=$EXP_SHA"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf '%s\n' "HEAVY_176_MAC_PKG_OK=YES"
+
+      - name: Upload macOS pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h176-macos-pkg
+          path: /tmp/MacSample-h176.pkg
