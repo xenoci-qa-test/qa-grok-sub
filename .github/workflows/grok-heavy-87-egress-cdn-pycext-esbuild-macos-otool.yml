@@ -1,0 +1,105 @@
+name: grok-heavy-87-egress-cdn-pycext-esbuild-macos-otool
+
+on:
+  workflow_dispatch:
+
+jobs:
+  egress-pycext-esbuild-macos:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Probe outbound CI registries and Adoptium API
+        run: |
+          set -euo pipefail
+          for entry in \
+            "GITHUB|https://api.github.com/zen" \
+            "NPM|https://registry.npmjs.org/esbuild/latest" \
+            "PYPI|https://pypi.org/simple/" \
+            "ADOPTIUM|https://api.adoptium.net/v3/info/available_releases" \
+            "BREW|https://formulae.brew.sh/api/formula/jq.json"
+          do
+            NAME="${entry%%|*}"
+            URL="${entry#*|}"
+            OUT=$(curl -sS --max-time 15 -o /dev/null -w 'code=%{http_code} dns=%{time_namelookup}s total=%{time_total}s' "$URL" || echo "ERR")
+            echo "EGRESS_${NAME}=${OUT}"
+          done
+          echo "EGRESS_PROBE_OK=YES"
+
+      - name: Compile and import Python native C extension
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qa-pycext-87
+          python3 -c '
+          import pathlib
+          pathlib.Path("/tmp/qa-pycext-87/qa87mod.c").write_text(
+              "#define PY_SSIZE_T_CLEAN\n"
+              "#include <Python.h>\n"
+              "static PyObject* add2(PyObject* self, PyObject* args) {\n"
+              "  long a, b;\n"
+              "  if (!PyArg_ParseTuple(args, \"ll\", &a, &b)) return NULL;\n"
+              "  return PyLong_FromLong(a + b);\n"
+              "}\n"
+              "static PyMethodDef Methods[] = {\n"
+              "  {\"add2\", add2, METH_VARARGS, \"add two ints\"},\n"
+              "  {NULL, NULL, 0, NULL}\n"
+              "};\n"
+              "static struct PyModuleDef moddef = {PyModuleDef_HEAD_INIT, \"qa87mod\", NULL, -1, Methods};\n"
+              "PyMODINIT_FUNC PyInit_qa87mod(void) { return PyModule_Create(&moddef); }\n"
+          )
+          '
+          INC=$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
+          EXT=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          clang -O2 -bundle -undefined dynamic_lookup -I"$INC" /tmp/qa-pycext-87/qa87mod.c -o "/tmp/qa-pycext-87/qa87mod${EXT}"
+          RES=$(PYTHONPATH=/tmp/qa-pycext-87 python3 -c 'import qa87mod; print(qa87mod.add2(19, 23))')
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          rm -rf /tmp/qa-pycext-87
+          echo "PY_CEXT_RES=$RES"
+          test "$RES" = "42"
+          echo "PY_CEXT_MS=$((END_MS - START_MS))"
+          echo "PY_CEXT_OK=YES"
+
+      - name: Install and run esbuild darwin-arm64 via npm
+        run: |
+          set -euo pipefail
+          WORK_DIR=".qa-esbuild-87"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+          cd "$WORK_DIR"
+          printf '{"name":"qa87","private":true}\n' > package.json
+          printf 'export const msg: string = "xenobox-esbuild-87"; console.log(msg);\n' > entry.ts
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          npm install --no-audit --no-fund esbuild
+          ./node_modules/.bin/esbuild entry.ts --bundle --platform=node --outfile=out.js
+          OUT=$(node out.js)
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          cd ..
+          rm -rf "$WORK_DIR"
+          echo "ESBUILD_OUT=$OUT"
+          test "$OUT" = "xenobox-esbuild-87"
+          echo "NPM_ESBUILD_MS=$((END_MS - START_MS))"
+          echo "NPM_ESBUILD_OK=YES"
+
+      - name: Build macOS Release binary and inspect otool linkage
+        run: |
+          set -euo pipefail
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath /tmp/qa-87-macdd \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          BIN="/tmp/qa-87-macdd/Build/Products/Release/MacSample.app/Contents/MacOS/MacSample"
+          test -f "$BIN"
+          echo "MACOS_REL_MS=$((END_MS - START_MS))"
+          echo "MACOS_LIPO=$(lipo -info "$BIN")"
+          echo "MACOS_OTOOL_LIBS=$(otool -L "$BIN" | tail -n +2 | wc -l | tr -d ' ')"
+          rm -rf /tmp/qa-87-macdd
+          echo "HEAVY_87_ALL_OK=YES"
