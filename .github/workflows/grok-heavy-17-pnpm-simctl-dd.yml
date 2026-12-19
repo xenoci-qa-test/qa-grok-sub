@@ -10,23 +10,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Diagnose broken pnpm shim
-        run: |
-          which -a pnpm || true
-          PNPM_BIN=$(command -v pnpm || true)
-          if [ -n "$PNPM_BIN" ]; then
-            ls -la "$PNPM_BIN" || true
-            file "$PNPM_BIN" || true
-            head -n 30 "$PNPM_BIN" || true
-          fi
-          pnpm --version 2>&1 || true
-          command -v corepack && corepack --version || echo "NO_COREPACK"
-
-      - name: Simulator lifecycle (create -> boot -> list -> shutdown -> delete)
+      - name: Simulator lifecycle (create -> boot -> shutdown -> delete)
         run: |
           set -euo pipefail
-          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and "iOS" in r.get("name","")]; print(rs[-1]["identifier"] if rs else "")')
-          DEVTYPE=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; ds=[d for d in json.load(sys.stdin)["devicetypes"] if "iPhone" in d.get("name","")]; print(ds[-1]["identifier"] if ds else "")')
+          read -r RUNTIME DEVTYPE < <(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          rs = [r for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and "iOS" in r.get("name", "")]
+          r = rs[-1]
+          iphones = [d for d in r.get("supportedDeviceTypes", []) if "iPhone" in d.get("name", "")]
+          print(r["identifier"], iphones[-1]["identifier"])
+          ')
           echo "SELECTED_RUNTIME=$RUNTIME"
           echo "SELECTED_DEVTYPE=$DEVTYPE"
 
