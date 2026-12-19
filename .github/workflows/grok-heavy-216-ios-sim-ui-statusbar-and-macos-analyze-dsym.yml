@@ -1,0 +1,75 @@
+name: grok-heavy-216-ios-sim-ui-statusbar-and-macos-analyze-dsym
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-statusbar-ui-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Override status bar and run UI tests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17") | .udid] | if index("C2224F16-C641-430A-9B04-01C206C62A10") then "C2224F16-C641-430A-9B04-01C206C62A10" else .[0] end')
+          test -n "${SIM_UDID}"
+          T0=$(date +%s)
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          T1=$(date +%s)
+          SIM_BOOT_SEC=$((T1 - T0))
+          xcrun simctl status_bar "${SIM_UDID}" override --time 09:41 --batteryState charged --batteryLevel 100
+          rm -rf /tmp/h216_art /tmp/h216_dd
+          mkdir -p /tmp/h216_art
+          T2=$(date +%s)
+          xcodebuild build-for-testing -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h216_dd CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          IOS_BFT_SEC=$((T3 - T2))
+          T4=$(date +%s)
+          xcodebuild test-without-building -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h216_dd -only-testing:TODOListMVVMUITests -parallel-testing-enabled NO -resultBundlePath /tmp/h216_art/h216_ui.xcresult CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          IOS_UI_SEC=$((T5 - T4))
+          xcrun simctl io "${SIM_UDID}" screenshot /tmp/h216_art/statusbar_ui.png
+          xcrun simctl status_bar "${SIM_UDID}" clear
+          SHOT_BYTES=$(stat -f%z /tmp/h216_art/statusbar_ui.png)
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h216_art/h216_ui.xcresult)
+          IOS_PASSED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.failedTests // 0')
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" "SIM_BOOT_SEC=${SIM_BOOT_SEC}" "IOS_BFT_SEC=${IOS_BFT_SEC}" "IOS_UI_SEC=${IOS_UI_SEC}" "SHOT_BYTES=${SHOT_BYTES}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "HEAVY_216_IOS_OK=YES"
+          test "${IOS_PASSED}" -ge 3
+          test "${IOS_FAILED}" -eq 0
+      - name: Upload UI screenshot and xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h216-ios-ui-and-shot
+          path: /tmp/h216_art
+          retention-days: 1
+
+  macos-analyze-archive-and-dsym:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Analyze archive and verify dSYM UUID
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h216_mac /tmp/h216_dd
+          mkdir -p /tmp/h216_mac
+          T0=$(date +%s)
+          xcodebuild analyze -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Debug -derivedDataPath /tmp/h216_dd CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          MAC_ANALYZE_SEC=$((T1 - T0))
+          T2=$(date +%s)
+          xcodebuild archive -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -archivePath /tmp/h216_mac/MacSample.xcarchive CODE_SIGNING_ALLOWED=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym SKIP_INSTALL=NO
+          T3=$(date +%s)
+          MAC_ARCHIVE_SEC=$((T3 - T2))
+          APP_PATH="/tmp/h216_mac/MacSample.xcarchive/Products/Applications/MacSample.app"
+          DSYM_PATH="/tmp/h216_mac/MacSample.xcarchive/dSYMs/MacSample.app.dSYM"
+          APP_UUID=$(dwarfdump --uuid "${APP_PATH}/Contents/MacOS/MacSample" | awk 'NR==1{print $2}')
+          DSYM_UUID=$(dwarfdump --uuid "${DSYM_PATH}" | awk 'NR==1{print $2}')
+          test "${APP_UUID}" = "${DSYM_UUID}"
+          codesign --force --sign - --deep "${APP_PATH}"
+          codesign --verify --deep --strict "${APP_PATH}"
+          printf '%s\n' "MAC_ANALYZE_SEC=${MAC_ANALYZE_SEC}" "MAC_ARCHIVE_SEC=${MAC_ARCHIVE_SEC}" "UUID_MATCH=YES" "ADHOC_CODESIGN_OK=YES" "HEAVY_216_MAC_OK=YES"
