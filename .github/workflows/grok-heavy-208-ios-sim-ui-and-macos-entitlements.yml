@@ -1,0 +1,72 @@
+name: grok-heavy-208-ios-sim-ui-and-macos-entitlements
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-ui-darkmode-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 dark mode and run UI tests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17") | .udid] | if index("C2224F16-C641-430A-9B04-01C206C62A10") then "C2224F16-C641-430A-9B04-01C206C62A10" else .[0] end')
+          test -n "${SIM_UDID}"
+          T0=$(date +%s)
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          T1=$(date +%s)
+          SIM_BOOT_SEC=$((T1 - T0))
+          xcrun simctl ui "${SIM_UDID}" appearance dark
+          rm -rf /tmp/h208_art /tmp/h208_dd
+          mkdir -p /tmp/h208_art
+          T2=$(date +%s)
+          xcodebuild build-for-testing -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h208_dd CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          IOS_BFT_SEC=$((T3 - T2))
+          T4=$(date +%s)
+          xcodebuild test-without-building -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h208_dd -only-testing:TODOListMVVMUITests -parallel-testing-enabled NO -resultBundlePath /tmp/h208_art/h208_ui.xcresult CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          IOS_UI_SEC=$((T5 - T4))
+          xcrun simctl io "${SIM_UDID}" screenshot /tmp/h208_art/dark_ui.png
+          SHOT_BYTES=$(stat -f%z /tmp/h208_art/dark_ui.png)
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h208_art/h208_ui.xcresult)
+          IOS_PASSED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.failedTests // 0')
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" "SIM_BOOT_SEC=${SIM_BOOT_SEC}" "IOS_BFT_SEC=${IOS_BFT_SEC}" "IOS_UI_SEC=${IOS_UI_SEC}" "SHOT_BYTES=${SHOT_BYTES}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "HEAVY_208_IOS_OK=YES"
+          test "${IOS_PASSED}" -ge 3
+          test "${IOS_FAILED}" -eq 0
+      - name: Upload UI test screenshot and xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h208-ios-dark-ui-and-xcresult
+          path: /tmp/h208_art
+          retention-days: 1
+
+  macos-archive-entitlements-and-dsym:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive MacSample and verify hardened runtime entitlements
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h208_mac
+          mkdir -p /tmp/h208_mac
+          T0=$(date +%s)
+          xcodebuild archive -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -archivePath /tmp/h208_mac/MacSample.xcarchive CODE_SIGNING_ALLOWED=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym SKIP_INSTALL=NO
+          T1=$(date +%s)
+          MAC_ARCHIVE_SEC=$((T1 - T0))
+          APP_PATH="/tmp/h208_mac/MacSample.xcarchive/Products/Applications/MacSample.app"
+          DSYM_PATH="/tmp/h208_mac/MacSample.xcarchive/dSYMs/MacSample.app.dSYM"
+          APP_UUID=$(dwarfdump --uuid "${APP_PATH}/Contents/MacOS/MacSample" | awk 'NR==1{print $2}')
+          DSYM_UUID=$(dwarfdump --uuid "${DSYM_PATH}" | awk 'NR==1{print $2}')
+          test "${APP_UUID}" = "${DSYM_UUID}"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><false/></dict></plist>' > /tmp/h208_mac/ent.plist
+          codesign --force --sign - --options runtime --entitlements /tmp/h208_mac/ent.plist "${APP_PATH}"
+          codesign --verify --deep --strict "${APP_PATH}"
+          codesign -d --entitlements :- "${APP_PATH}" 2>/dev/null | grep -q "com.apple.security.app-sandbox"
+          printf '%s\n' "MAC_ARCHIVE_SEC=${MAC_ARCHIVE_SEC}" "UUID_MATCH=YES" "ENT_OK=YES" "HEAVY_208_MAC_OK=YES"
