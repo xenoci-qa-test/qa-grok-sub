@@ -1,0 +1,137 @@
+name: grok-heavy-218-ios-sim-darkmode-unit-and-macos-universal-zip
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-darkmode-unit-and-cov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 simulator in dark mode and run unit tests with coverage
+        run: |
+          set -euo pipefail
+          CANDIDATES=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name == "iPhone 17" and .isAvailable == true) | .udid')
+          UDID=$(printf '%s\n' "$CANDIDATES" | awk '/^C2224F16/{print; found=1; exit} END{if(!found) exit 1}' || printf '%s\n' "$CANDIDATES" | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            printf '%s\n' "NO_IPHONE_17_SIM"
+            exit 1
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl io "$UDID" screenshot /tmp/h218-darkmode.png
+          SHOT_BYTES=$(stat -f%z /tmp/h218-darkmode.png)
+          printf '%s\n' "SHOT_BYTES=$SHOT_BYTES"
+          if [ "$SHOT_BYTES" -le 1000 ]; then
+            printf '%s\n' "SCREENSHOT_TOO_SMALL"
+            exit 1
+          fi
+
+          rm -rf /tmp/h218-dd /tmp/h218-ios.xcresult /tmp/h218-ios-out
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -derivedDataPath /tmp/h218-dd \
+            -resultBundlePath /tmp/h218-ios.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_TEST_SEC=$((T3 - T2))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h218-ios.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')
+          xcrun xccov view --report --json /tmp/h218-ios.xcresult > /tmp/h218-cov.json
+          IOS_LINE_COV_PCT=$(jq -r '((.lineCoverage // 0) * 10000 | round) / 100' /tmp/h218-cov.json)
+
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          printf '%s\n' "IOS_LINE_COV_PCT=$IOS_LINE_COV_PCT"
+
+          if [ "$IOS_PASSED" -lt 1 ] || [ "$IOS_FAILED" -ne 0 ]; then
+            printf '%s\n' "IOS_TEST_ASSERT_FAILED"
+            exit 1
+          fi
+
+          mkdir -p /tmp/h218-ios-out
+          cp -R /tmp/h218-ios.xcresult /tmp/h218-darkmode.png /tmp/h218-cov.json /tmp/h218-ios-out/
+          printf '%s\n' "HEAVY_218_IOS_OK=YES"
+
+      - name: Upload iOS darkmode screenshot and xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h218-ios-darkmode-xcresult
+          path: /tmp/h218-ios-out
+
+  macos-universal-zip-and-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal MacSample app, ad-hoc codesign, ditto zip, and verify SHA
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h218-mac-dd /tmp/MacSample-universal.zip /tmp/h218-unzip
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h218-mac-dd \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_UNIV_SEC=$((T1 - T0))"
+
+          APP_PATH="/tmp/h218-mac-dd/Build/Products/Release/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          MAC_ARCHS=$(lipo -archs "$BIN_PATH")
+          printf '%s\n' "MAC_ARCHS=$MAC_ARCHS"
+          case "$MAC_ARCHS" in
+            *arm64*x86_64*|*x86_64*arm64*) ;;
+            *)
+              printf '%s\n' "MISSING_UNIVERSAL_ARCH"
+              exit 1
+              ;;
+          esac
+
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          printf '%s\n' "ADHOC_CODESIGN_OK=YES"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" /tmp/MacSample-universal.zip
+          ZIP_BYTES=$(stat -f%z /tmp/MacSample-universal.zip)
+          printf '%s\n' "ZIP_BYTES=$ZIP_BYTES"
+
+          mkdir -p /tmp/h218-unzip
+          ditto -x -k /tmp/MacSample-universal.zip /tmp/h218-unzip
+          ORIG_SHA=$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')
+          UNZIP_SHA=$(shasum -a 256 /tmp/h218-unzip/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "UNZIP_SHA=$UNZIP_SHA"
+          if [ "$ORIG_SHA" != "$UNZIP_SHA" ]; then
+            printf '%s\n' "ZIP_SHA_MISMATCH"
+            exit 1
+          fi
+          printf '%s\n' "HEAVY_218_MAC_OK=YES"
+
+      - name: Upload universal macOS zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: h218-macos-universal-zip
+          path: /tmp/MacSample-universal.zip
