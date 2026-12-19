@@ -1,0 +1,157 @@
+name: grok-heavy-246-ios-video-fixed-unit-and-macos-archive-verify
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-video-fixed-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot simulator, record video with bounded stop, and run unit tests
+        run: |
+          set -euo pipefail
+          SIM_JSON="/tmp/h246-sims.json"
+          xcrun simctl list devices available -j > "$SIM_JSON"
+          UDID="$(jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17")][0].udid // empty' "$SIM_JSON")"
+          if [ -z "$UDID" ]; then
+            UDID="$(jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | startswith("iPhone")))][0].udid // empty' "$SIM_JSON")"
+          fi
+          SIM_NAME="$(jq -r --arg u "$UDID" '[.devices[] | .[] | select(.udid == $u)][0].name // "unknown"' "$SIM_JSON")"
+          printf 'SIM_UDID=%s\n' "$UDID"
+          printf 'SIM_NAME=%s\n' "$SIM_NAME"
+          test -n "$UDID"
+
+          T0="$(date +%s)"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1="$(date +%s)"
+          printf 'SIM_BOOT_SEC=%s\n' "$((T1 - T0))"
+
+          VID_PATH="/tmp/h246-sim.mp4"
+          rm -f "$VID_PATH"
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force "$VID_PATH" >/tmp/h246-rec.log 2>&1 &
+          REC_PID=$!
+          sleep 4
+          pkill -INT -f "simctl.*recordVideo" || true
+          kill -INT "$REC_PID" 2>/dev/null || true
+          STOPPED="NO"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if ! kill -0 "$REC_PID" 2>/dev/null; then
+              STOPPED="YES"
+              break
+            fi
+            sleep 1
+          done
+          if [ "$STOPPED" = "NO" ]; then
+            pkill -TERM -f "simctl.*recordVideo" || true
+            kill -TERM "$REC_PID" 2>/dev/null || true
+            sleep 2
+            pkill -KILL -f "simctl.*recordVideo" || true
+            kill -KILL "$REC_PID" 2>/dev/null || true
+          fi
+          wait "$REC_PID" 2>/dev/null || true
+          printf 'VID_STOP_GRACEFUL=%s\n' "$STOPPED"
+          if [ -f "$VID_PATH" ]; then
+            VID_BYTES="$(stat -f%z "$VID_PATH")"
+            printf 'VID_BYTES=%s\n' "$VID_BYTES"
+            printf 'VID_FILE=%s\n' "$(file -b "$VID_PATH")"
+          else
+            printf 'VID_BYTES=0\n'
+          fi
+
+          RES_PATH="/tmp/h246-ios.xcresult"
+          rm -rf "$RES_PATH"
+          T2="$(date +%s)"
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RES_PATH" \
+            CODE_SIGNING_ALLOWED=NO
+          T3="$(date +%s)"
+          printf 'IOS_TEST_SEC=%s\n' "$((T3 - T2))"
+
+          SUM_JSON="/tmp/h246-summary.json"
+          xcrun xcresulttool get test-results summary --path "$RES_PATH" > "$SUM_JSON"
+          IOS_PASSED="$(jq -r '.passedTests // 0' "$SUM_JSON")"
+          IOS_FAILED="$(jq -r '.failedTests // 0' "$SUM_JSON")"
+          printf 'IOS_PASSED=%s\n' "$IOS_PASSED"
+          printf 'IOS_FAILED=%s\n' "$IOS_FAILED"
+          test "$IOS_PASSED" -ge 1
+          test "$IOS_FAILED" -eq 0
+
+          mkdir -p /tmp/h246-ios-art
+          cp -R "$RES_PATH" /tmp/h246-ios-art/
+          if [ -f "$VID_PATH" ]; then
+            cp "$VID_PATH" /tmp/h246-ios-art/
+          fi
+          printf 'HEAVY_246_IOS_OK=YES\n'
+
+      - name: Upload iOS xcresult and video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h246-ios-result-and-video
+          path: /tmp/h246-ios-art
+          retention-days: 1
+
+  macos-archive-verify-and-zip:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample, verify dSYM UUID, codesign, otool, and zip
+        run: |
+          set -euo pipefail
+          ARCH_PATH="/tmp/h246-MacSample.xcarchive"
+          rm -rf "$ARCH_PATH" /tmp/h246-mac-art
+          mkdir -p /tmp/h246-mac-art
+          T0="$(date +%s)"
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCH_PATH" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+          T1="$(date +%s)"
+          printf 'MAC_ARCHIVE_SEC=%s\n' "$((T1 - T0))"
+
+          APP_BIN="$ARCH_PATH/Products/Applications/MacSample.app/Contents/MacOS/MacSample"
+          DSYM_BIN="$ARCH_PATH/dSYMs/MacSample.app.dSYM"
+          APP_UUID="$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}' | sort | tr '\n' ',' | sed 's/,$//')"
+          DSYM_UUID="$(dwarfdump --uuid "$DSYM_BIN" | awk '{print $2}' | sort | tr '\n' ',' | sed 's/,$//')"
+          printf 'APP_UUID=%s\n' "$APP_UUID"
+          printf 'DSYM_UUID=%s\n' "$DSYM_UUID"
+          test -n "$APP_UUID"
+          test "$APP_UUID" = "$DSYM_UUID"
+          printf 'UUID_MATCH=YES\n'
+
+          codesign --verify --deep --strict "$ARCH_PATH/Products/Applications/MacSample.app"
+          printf 'CODESIGN_OK=YES\n'
+          printf 'MAC_ARCHS=%s\n' "$(lipo -archs "$APP_BIN")"
+          OTOOL_LINES="$(otool -L "$APP_BIN" | wc -l | tr -d ' ')"
+          printf 'OTOOL_LINES=%s\n' "$OTOOL_LINES"
+
+          ZIP_PATH="/tmp/h246-mac-art/MacSample.app.zip"
+          ditto -c -k --keepParent "$ARCH_PATH/Products/Applications/MacSample.app" "$ZIP_PATH"
+          ZIP_BYTES="$(stat -f%z "$ZIP_PATH")"
+          printf 'ZIP_BYTES=%s\n' "$ZIP_BYTES"
+          test "$ZIP_BYTES" -gt 1000
+          printf 'HEAVY_246_MAC_OK=YES\n'
+
+      - name: Upload macOS app zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h246-macos-app-zip
+          path: /tmp/h246-mac-art/MacSample.app.zip
+          retention-days: 1
