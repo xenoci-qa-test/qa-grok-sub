@@ -1,0 +1,80 @@
+name: grok-heavy-172-ios-uitest-and-macos-archive-dsym
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-uitest-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Boot iPhone 17 and run UI tests
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name=="iPhone 17")][0].udid')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h172_ui_dd \
+            -resultBundlePath /tmp/h172_ui.xcresult \
+            -parallel-testing-enabled NO \
+            -only-testing:TODOListMVVMUITests \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          echo "IOS_UITEST_SEC=$((T3 - T2))"
+          xcrun xcresulttool get test-results summary --path /tmp/h172_ui.xcresult | jq -r '"XCRESULT_RESULT=\(.result) PASSED=\(.passedTests) FAILED=\(.failedTests)"'
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_172_UI_OK=YES"
+      - name: Upload UI xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h172-ui-xcresult
+          path: /tmp/h172_ui.xcresult
+          retention-days: 1
+
+  macos-archive-dsym-verified:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Archive MacSample verify dSYM UUID and ad-hoc codesign
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -archivePath /tmp/h172_mac.xcarchive \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          echo "MAC_ARCHIVE_SEC=$((T1 - T0))"
+          APP=$(find /tmp/h172_mac.xcarchive -name 'MacSample.app' -type d | awk 'NR==1{print}')
+          DSYM=$(find /tmp/h172_mac.xcarchive -name 'MacSample.app.dSYM' -type d | awk 'NR==1{print}')
+          echo "APP=$APP"
+          echo "DSYM=$DSYM"
+          test -n "$APP"
+          test -n "$DSYM"
+          BIN_UUID=$(dwarfdump --uuid "$APP/Contents/MacOS/MacSample" | awk '{print $2}' | sort | tr '\n' ',')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM" | awk '{print $2}' | sort | tr '\n' ',')
+          echo "BIN_UUID=$BIN_UUID"
+          echo "DSYM_UUID=$DSYM_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          echo "HEAVY_172_ARCHIVE_OK=YES"
