@@ -1,0 +1,144 @@
+name: grok-heavy-224-ios-sim-ui-statusbar-and-macos-entitlements-otool
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-statusbar-ui-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Override iPhone 17 status bar, capture screenshot, and run UI tests
+        run: |
+          set -euo pipefail
+          CANDIDATES=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name == "iPhone 17" and .isAvailable == true) | .udid')
+          UDID=$(printf '%s\n' "$CANDIDATES" | awk '/^C2224F16/{print; found=1; exit} END{if(!found) exit 1}' || printf '%s\n' "$CANDIDATES" | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            printf '%s\n' "NO_IPHONE_17_SIM"
+            exit 1
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          xcrun simctl status_bar "$UDID" override --time 09:41 --batteryState charged --batteryLevel 100
+          xcrun simctl io "$UDID" screenshot /tmp/h224-statusbar.png
+          SHOT_BYTES=$(stat -f%z /tmp/h224-statusbar.png)
+          printf '%s\n' "SHOT_BYTES=$SHOT_BYTES"
+          if [ "$SHOT_BYTES" -le 1000 ]; then
+            printf '%s\n' "SCREENSHOT_TOO_SMALL"
+            exit 1
+          fi
+
+          rm -rf /tmp/h224-dd /tmp/h224-ios.xcresult /tmp/h224-ios-out
+          T2=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h224-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_BFT_SEC=$((T3 - T2))"
+
+          T4=$(date +%s)
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMUITests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath /tmp/h224-dd \
+            -resultBundlePath /tmp/h224-ios.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          printf '%s\n' "IOS_UI_SEC=$((T5 - T4))"
+
+          xcrun simctl status_bar "$UDID" clear || true
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h224-ios.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          if [ "$IOS_PASSED" -lt 3 ] || [ "$IOS_FAILED" -ne 0 ]; then
+            printf '%s\n' "IOS_UI_ASSERT_FAILED"
+            exit 1
+          fi
+
+          mkdir -p /tmp/h224-ios-out
+          cp -R /tmp/h224-ios.xcresult /tmp/h224-statusbar.png /tmp/h224-ios-out/
+          printf '%s\n' "HEAVY_224_IOS_OK=YES"
+
+      - name: Upload iOS UI xcresult and screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: h224-ios-ui-xcresult
+          path: /tmp/h224-ios-out
+
+  macos-entitlements-otool-and-dsym:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Archive MacSample, verify dSYM UUID, sign with entitlements, and inspect otool
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h224-mac.xcarchive /tmp/h224-ent.plist
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath /tmp/h224-mac.xcarchive \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((T1 - T0))"
+
+          APP_PATH="/tmp/h224-mac.xcarchive/Products/Applications/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          DSYM_PATH="/tmp/h224-mac.xcarchive/dSYMs/MacSample.app.dSYM"
+
+          APP_UUID=$(dwarfdump --uuid "$BIN_PATH" | awk '{print $2}' | awk 'NR==1{print}')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}' | awk 'NR==1{print}')
+          printf '%s\n' "APP_UUID=$APP_UUID"
+          printf '%s\n' "DSYM_UUID=$DSYM_UUID"
+          if [ -z "$APP_UUID" ] || [ "$APP_UUID" != "$DSYM_UUID" ]; then
+            printf '%s\n' "UUID_MISMATCH"
+            exit 1
+          fi
+          printf '%s\n' "UUID_MATCH=YES"
+
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' > /tmp/h224-ent.plist
+          printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' >> /tmp/h224-ent.plist
+          printf '%s\n' '<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><false/></dict></plist>' >> /tmp/h224-ent.plist
+
+          codesign --force --deep --sign - --entitlements /tmp/h224-ent.plist "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          ENT_OUT=$(codesign -d --entitlements :- "$APP_PATH" 2>/dev/null || true)
+          case "$ENT_OUT" in
+            *com.apple.security.app-sandbox*)
+              printf '%s\n' "ENT_OK=YES"
+              ;;
+            *)
+              printf '%s\n' "ENT_OK=NO"
+              exit 1
+              ;;
+          esac
+
+          OTOOL_LINES=$(otool -L "$BIN_PATH" | wc -l | awk '{print $1}')
+          printf '%s\n' "OTOOL_LINES=$OTOOL_LINES"
+          if [ "$OTOOL_LINES" -lt 2 ]; then
+            printf '%s\n' "OTOOL_TOO_FEW"
+            exit 1
+          fi
+          printf '%s\n' "HEAVY_224_MAC_OK=YES"
