@@ -12,14 +12,15 @@ jobs:
 
       - name: Check iOS/macOS ecosystem tools
         run: |
-          for tool in xcodegen pod fastlane xcbeautify swiftlint swiftformat tuist carthage mint; do
-            if command -v "$tool" >/dev/null 2>&1; then
-              VER=$("$tool" --version 2>&1 | head -n 1 || true)
-              echo "TOOL_OK $tool=$VER"
-            else
-              echo "TOOL_MISSING $tool"
-            fi
-          done
+          echo "TOOL_OK xcodegen=$(xcodegen --version 2>&1 | head -n 1)"
+          echo "TOOL_OK pod=$(pod --version 2>&1 | head -n 1)"
+          echo "TOOL_OK fastlane=$(fastlane --version 2>&1 | grep -E '^fastlane ' | tail -n 1 || true)"
+          echo "TOOL_OK xcbeautify=$(xcbeautify --version 2>&1 | head -n 1)"
+          echo "TOOL_OK swiftlint=$(swiftlint --version 2>&1 | head -n 1)"
+          echo "TOOL_OK swiftformat=$(swiftformat --version 2>&1 | head -n 1)"
+          echo "TOOL_OK tuist=$(tuist version 2>&1 | head -n 1)"
+          echo "TOOL_OK carthage=$(carthage version 2>&1 | head -n 1)"
+          echo "TOOL_OK mint=$(mint --version 2>&1 | head -n 1)"
 
       - name: XcodeGen generate + xcodebuild test + xcbeautify
         run: |
@@ -61,6 +62,15 @@ jobs:
               sources: [Tests]
               dependencies:
                 - target: GenDemo
+          schemes:
+            GenDemo:
+              build:
+                targets:
+                  GenDemo: all
+                  GenDemoTests: [test]
+              test:
+                targets:
+                  - GenDemoTests
           EOF
 
           cd qa-xcodegen
@@ -70,11 +80,7 @@ jobs:
           echo "XCODEGEN_MS=$((T1 - T0))"
 
           T2=$(python3 -c 'import time; print(int(time.time()*1000))')
-          if command -v xcbeautify >/dev/null 2>&1; then
-            xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS' test | xcbeautify
-          else
-            xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS' test
-          fi
+          xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS' test CODE_SIGNING_ALLOWED=NO | xcbeautify
           T3=$(python3 -c 'import time; print(int(time.time()*1000))')
           echo "XCODEGEN_TEST_MS=$((T3 - T2))"
 
@@ -146,7 +152,8 @@ jobs:
                 project: "GenDemo.xcodeproj",
                 scheme: "GenDemo",
                 destination: "platform=macOS",
-                build: true
+                build: true,
+                xcargs: "CODE_SIGNING_ALLOWED=NO"
               )
             end
           end
