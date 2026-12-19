@@ -1,0 +1,90 @@
+name: grok-heavy-57-simctl-snapshot-prep-release-tools
+
+on:
+  workflow_dispatch:
+
+jobs:
+  simctl-snapshot-prep-release-tools:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check macOS/iOS release & distribution Xcode CLIs
+        run: |
+          set -euo pipefail
+          for tool in notarytool stapler altool agvtool swift-symbolgraph-extract productbuild pkgbuild hdiutil; do
+            if xcrun -f "$tool" >/dev/null 2>&1 || command -v "$tool" >/dev/null 2>&1; then
+              echo "RELEASE_CLI_${tool}=FOUND"
+            else
+              echo "RELEASE_CLI_${tool}=MISSING"
+            fi
+          done
+          xcrun notarytool --version || true
+          xcrun stapler --version || true
+
+      - name: Build TODOListMVVM and test simctl status_bar, privacy grant, and addmedia
+        run: |
+          set -euo pipefail
+          DD="/tmp/qa57-dd"
+          rm -rf "$DD" /tmp/qa57-raw.png /tmp/qa57-clean.png
+          xcodebuild \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO \
+            build >/tmp/qa57-build.log 2>&1
+
+          APP_PATH="$(find "$DD/Build/Products" -maxdepth 3 -name 'TODOListMVVM.app' | head -n 1)"
+          echo "APP_PATH=$APP_PATH"
+          test -d "$APP_PATH"
+
+          cat <<'PYEOF' > /tmp/qa57-pick-sim.py
+          import json, sys
+          data = json.load(sys.stdin)
+          for rt, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if "iPhone" in d.get("name", "") and d.get("isAvailable"):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PYEOF
+
+          UDID="$(xcrun simctl list devices available -j | python3 /tmp/qa57-pick-sim.py)"
+          echo "SIM_UDID=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl privacy "$UDID" grant photos com.example.TODOListMVVM
+          echo "PRIVACY_GRANT_OK=YES"
+
+          xcrun simctl status_bar "$UDID" override \
+            --time "9:41" \
+            --dataNetwork wifi \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100
+          echo "STATUS_BAR_OVERRIDE_OK=YES"
+
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM
+          sleep 2
+          xcrun simctl io "$UDID" screenshot /tmp/qa57-raw.png
+          test -s /tmp/qa57-raw.png
+
+          xcrun simctl addmedia "$UDID" /tmp/qa57-raw.png
+          echo "ADDMEDIA_OK=YES"
+
+          xcrun simctl io "$UDID" screenshot /tmp/qa57-clean.png
+          ls -lh /tmp/qa57-clean.png
+          xcrun simctl status_bar "$UDID" clear
+          xcrun simctl shutdown "$UDID" || true
+          rm -rf "$DD"
+          echo "SIMCTL_SNAPSHOT_PREP_OK=YES"
