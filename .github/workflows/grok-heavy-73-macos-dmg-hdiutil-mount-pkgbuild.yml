@@ -1,0 +1,77 @@
+name: grok-heavy-73-macos-dmg-hdiutil-mount-pkgbuild
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-dmg-and-pkg:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample release app and package DMG and PKG
+        run: |
+          set -euo pipefail
+          WORK="$PWD/mac-release-qa"
+          MNT="/tmp/qa-dmg-mnt"
+          rm -rf "$WORK" "$MNT"
+          mkdir -p "$WORK/stage" "$MNT"
+
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination "platform=macOS" \
+            -derivedDataPath "$WORK/dd" \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "MACOS_REL_BUILD_MS=$((T1 - T0))"
+
+          APP_DIR=$(find "$WORK/dd/Build/Products/Release" -maxdepth 2 -name "*.app" -type d | head -n 1)
+          APP_NAME=$(basename "$APP_DIR")
+          APP_BIN=$(find "$APP_DIR/Contents/MacOS" -maxdepth 1 -type f | head -n 1)
+          ORIG_SHA=$(shasum -a 256 "$APP_BIN" | awk '{print $1}')
+          echo "APP_NAME=$APP_NAME"
+          echo "ORIG_SHA=$ORIG_SHA"
+
+          cp -R "$APP_DIR" "$WORK/stage/$APP_NAME"
+          ln -s /Applications "$WORK/stage/Applications"
+
+          TD0=$(python3 -c "import time; print(int(time.time()*1000))")
+          hdiutil create -volname "MacSampleQA" -srcfolder "$WORK/stage" -ov -format UDZO "$WORK/MacSample.dmg"
+          TD1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "DMG_CREATE_MS=$((TD1 - TD0))"
+          echo "DMG_SIZE_BYTES=$(stat -f%z "$WORK/MacSample.dmg")"
+
+          TM0=$(python3 -c "import time; print(int(time.time()*1000))")
+          hdiutil attach "$WORK/MacSample.dmg" -nobrowse -readonly -mountpoint "$MNT"
+          MNT_BIN=$(find "$MNT/$APP_NAME/Contents/MacOS" -maxdepth 1 -type f | head -n 1)
+          MNT_SHA=$(shasum -a 256 "$MNT_BIN" | awk '{print $1}')
+          hdiutil detach "$MNT" || hdiutil detach "$MNT" -force
+          TM1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "DMG_MOUNT_VERIFY_MS=$((TM1 - TM0))"
+          if [ "$ORIG_SHA" = "$MNT_SHA" ]; then
+            echo "DMG_SHA_MATCH=YES"
+          else
+            echo "DMG_SHA_MATCH=NO"
+            exit 1
+          fi
+
+          TP0=$(python3 -c "import time; print(int(time.time()*1000))")
+          pkgbuild \
+            --component "$APP_DIR" \
+            --install-location /Applications \
+            --identifier com.xenoci.qa.macsample \
+            --version 1.0.0 \
+            "$WORK/MacSample.pkg"
+          TP1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "PKG_BUILD_MS=$((TP1 - TP0))"
+          echo "PKG_SIZE_BYTES=$(stat -f%z "$WORK/MacSample.pkg")"
+          PKG_FILES=$(pkgutil --payload-files "$WORK/MacSample.pkg" | wc -l | tr -d ' ')
+          echo "PKG_PAYLOAD_COUNT=$PKG_FILES"
+          echo "MACOS_RELEASE_PKG_OK=YES"
+
+          rm -rf "$WORK" "$MNT"
