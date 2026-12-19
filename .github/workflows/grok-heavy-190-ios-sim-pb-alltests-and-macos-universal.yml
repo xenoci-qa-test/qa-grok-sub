@@ -1,0 +1,112 @@
+name: grok-heavy-190-ios-sim-pb-alltests-and-macos-universal
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-pb-privacy-and-all-tests:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 test pasteboard privacy and run all unit and UI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h190-ios-out
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; sims=[x for rt,arr in d.items() if "iOS" in rt for x in arr if x.get("isAvailable") and x.get("name")=="iPhone 17"]; print(sims[0]["udid"] if sims else "")')
+          test -n "$SIM_UDID"
+          printf '%s\n' "SIM_UDID=$SIM_UDID"
+
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((TB1 - TB0))"
+
+          printf '%s' "xenobox-h190-pasteboard-check" | xcrun simctl pbcopy "$SIM_UDID"
+          PB_OUT=$(xcrun simctl pbpaste "$SIM_UDID")
+          printf '%s\n' "PB_OUT=$PB_OUT"
+          test "$PB_OUT" = "xenobox-h190-pasteboard-check"
+          printf '%s\n' "PB_MATCH=YES"
+
+          TBFT0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h190-dd \
+            -quiet
+          TBFT1=$(date +%s)
+          printf '%s\n' "IOS_BFT_SEC=$((TBFT1 - TBFT0))"
+
+          APP_PATH=$(find /tmp/h190-dd/Build/Products -maxdepth 3 -name 'TODOListMVVM.app' -type d | awk 'NR==1{print}')
+          test -d "$APP_PATH"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl privacy "$SIM_UDID" grant photos com.example.TODOListMVVM
+          printf '%s\n' "PRIVACY_GRANT_OK=YES"
+
+          TT0=$(date +%s)
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h190-dd \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/h190-ios-out/h190-all.xcresult \
+            -quiet
+          TT1=$(date +%s)
+          printf '%s\n' "IOS_ALL_TWB_SEC=$((TT1 - TT0))"
+
+          xcrun xcresulttool get test-results summary --path /tmp/h190-ios-out/h190-all.xcresult > /tmp/h190-ios-out/summary.json
+          python3 -c 'import json; d=json.load(open("/tmp/h190-ios-out/summary.json")); print("IOS_PASSED=" + str(d.get("passedTests")) + " IOS_FAILED=" + str(d.get("failedTests")))'
+          printf '%s\n' "HEAVY_190_IOS_OK=YES"
+
+      - name: Upload iOS all-tests xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h190-ios-all-xcresult
+          path: /tmp/h190-ios-out/h190-all.xcresult
+          retention-days: 1
+
+  macos-universal-build-and-adhoc-codesign:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build universal MacSample verify lipo and ad-hoc codesign
+        shell: bash
+        run: |
+          set -euo pipefail
+          TB0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h190-mac-dd \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          TB1=$(date +%s)
+
+          APP_DIR=/tmp/h190-mac-dd/Build/Products/Release/MacSample.app
+          APP_BIN="$APP_DIR/Contents/MacOS/MacSample"
+          test -f "$APP_BIN"
+
+          ARCHS=$(lipo -archs "$APP_BIN")
+          printf '%s\n' "MAC_UNIV_BUILD_SEC=$((TB1 - TB0))"
+          printf '%s\n' "MAC_UNIV_ARCHS=$ARCHS"
+          printf '%s\n' "$ARCHS" | grep -q "arm64"
+          printf '%s\n' "$ARCHS" | grep -q "x86_64"
+
+          codesign --force --deep --sign - "$APP_DIR"
+          codesign --verify --deep --strict "$APP_DIR"
+          OTOOL_LINES=$(otool -L "$APP_BIN" | wc -l | tr -d ' ')
+          printf '%s\n' "ADHOC_CODESIGN_OK=YES"
+          printf '%s\n' "OTOOL_LINES=$OTOOL_LINES"
+          printf '%s\n' "HEAVY_190_MAC_OK=YES"
