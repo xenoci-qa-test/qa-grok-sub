@@ -1,0 +1,77 @@
+name: grok-heavy-162-ios-sim-ui-and-xcframework
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-appearance-and-privacy:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test iPhone 17 appearance toggle privacy and listapps
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17") | .udid' | sed -n '1p')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcodebuild -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath /tmp/h162_dd build > /tmp/h162_build.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T3=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T3 - T2))"
+          APP_PATH="/tmp/h162_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl privacy "$SIM_UDID" grant photos com.example.TODOListMVVM
+          xcrun simctl ui "$SIM_UDID" appearance dark
+          APP_MODE=$(xcrun simctl ui "$SIM_UDID" appearance)
+          echo "APPEARANCE_DARK=$APP_MODE"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          sleep 1
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/h162_dark.png
+          xcrun simctl ui "$SIM_UDID" appearance light
+          echo "APPEARANCE_LIGHT=$(xcrun simctl ui "$SIM_UDID" appearance)"
+          xcrun simctl privacy "$SIM_UDID" reset all com.example.TODOListMVVM
+          HAS_BUNDLE=$(xcrun simctl listapps "$SIM_UDID" | grep -c 'com.example.TODOListMVVM' || true)
+          echo "LISTAPPS_MATCHES=$HAS_BUNDLE"
+          test "$HAS_BUNDLE" -ge 1
+          echo "DARK_SHOT_BYTES=$(stat -f%z /tmp/h162_dark.png)"
+          xcrun simctl terminate "$SIM_UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_162_SIM_UI_OK=YES"
+
+  universal-macos-and-iossim-xcframework:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal macOS and iOS simulator XCFramework
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h162_lib
+          mkdir -p /tmp/h162_lib/include /tmp/h162_lib/src /tmp/h162_lib/build
+          printf 'int h162_add(int a, int b);\n' > /tmp/h162_lib/include/h162.h
+          printf '#include "h162.h"\nint h162_add(int a, int b) { return a + b; }\n' > /tmp/h162_lib/src/h162.c
+          MAC_SDK=$(xcrun --sdk macosx --show-sdk-path)
+          SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          T0=$(date +%s)
+          clang -isysroot "$MAC_SDK" -arch arm64 -mmacosx-version-min=14.0 -I /tmp/h162_lib/include -c /tmp/h162_lib/src/h162.c -o /tmp/h162_lib/build/mac_arm64.o
+          clang -isysroot "$MAC_SDK" -arch x86_64 -mmacosx-version-min=14.0 -I /tmp/h162_lib/include -c /tmp/h162_lib/src/h162.c -o /tmp/h162_lib/build/mac_x86_64.o
+          ar rcs /tmp/h162_lib/build/libh162_mac_arm64.a /tmp/h162_lib/build/mac_arm64.o
+          ar rcs /tmp/h162_lib/build/libh162_mac_x86_64.a /tmp/h162_lib/build/mac_x86_64.o
+          lipo -create /tmp/h162_lib/build/libh162_mac_arm64.a /tmp/h162_lib/build/libh162_mac_x86_64.a -output /tmp/h162_lib/build/libh162_mac_univ.a
+          clang -isysroot "$SIM_SDK" -arch arm64 -mios-simulator-version-min=17.0 -I /tmp/h162_lib/include -c /tmp/h162_lib/src/h162.c -o /tmp/h162_lib/build/sim_arm64.o
+          ar rcs /tmp/h162_lib/build/libh162_sim.a /tmp/h162_lib/build/sim_arm64.o
+          xcodebuild -create-xcframework -library /tmp/h162_lib/build/libh162_mac_univ.a -headers /tmp/h162_lib/include -library /tmp/h162_lib/build/libh162_sim.a -headers /tmp/h162_lib/include -output /tmp/h162_lib/build/H162.xcframework
+          T1=$(date +%s)
+          echo "XCFRAMEWORK_SEC=$((T1 - T0))"
+          plutil -lint /tmp/h162_lib/build/H162.xcframework/Info.plist
+          lipo -info /tmp/h162_lib/build/H162.xcframework/macos-arm64_x86_64/libh162_mac_univ.a
+          printf '#include <stdio.h>\n#include "h162.h"\nint main(void) { printf("H162_SUM=%%d\\n", h162_add(19, 23)); return 0; }\n' > /tmp/h162_lib/src/main.c
+          clang -isysroot "$MAC_SDK" -arch arm64 -I /tmp/h162_lib/build/H162.xcframework/macos-arm64_x86_64/Headers /tmp/h162_lib/src/main.c /tmp/h162_lib/build/H162.xcframework/macos-arm64_x86_64/libh162_mac_univ.a -o /tmp/h162_lib/build/h162_consumer
+          /tmp/h162_lib/build/h162_consumer
+          echo "HEAVY_162_XCFRAMEWORK_OK=YES"
