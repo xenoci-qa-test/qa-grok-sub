@@ -1,0 +1,120 @@
+name: grok-heavy-41-metal-shader-sdks-macapp
+
+on:
+  workflow_dispatch:
+
+jobs:
+  metal-compute-and-sdks:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inventory Xcode SDKs and simulator runtimes
+        run: |
+          set -euo pipefail
+          xcodebuild -showsdks
+          xcrun simctl list runtimes
+          echo "SDK_INVENTORY_OK=YES"
+
+      - name: Compile Metal shaders (macOS + iOS) and run GPU compute kernel
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa41-metal
+          mkdir -p /tmp/qa41-metal
+
+          cat <<'EOF' > /tmp/qa41-metal/add.metal
+          #include <metal_stdlib>
+          using namespace metal;
+
+          kernel void vec_add(
+              device const float *a [[buffer(0)]],
+              device const float *b [[buffer(1)]],
+              device float *out [[buffer(2)]],
+              uint id [[thread_position_in_grid]]
+          ) {
+              out[id] = a[id] + b[id];
+          }
+          EOF
+
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun -sdk macosx metal -c /tmp/qa41-metal/add.metal -o /tmp/qa41-metal/add_mac.air
+          xcrun -sdk macosx metallib /tmp/qa41-metal/add_mac.air -o /tmp/qa41-metal/add_mac.metallib
+          xcrun -sdk iphoneos metal -c /tmp/qa41-metal/add.metal -o /tmp/qa41-metal/add_ios.air
+          xcrun -sdk iphoneos metallib /tmp/qa41-metal/add_ios.air -o /tmp/qa41-metal/add_ios.metallib
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "METAL_COMPILE_MS=$((T1 - T0))"
+          ls -lh /tmp/qa41-metal/*.metallib
+
+          cat <<'EOF' > /tmp/qa41-metal/run_gpu.swift
+          import Foundation
+          import Metal
+
+          guard let device = MTLCreateSystemDefaultDevice() else {
+              fputs("NO_METAL_DEVICE\n", stderr)
+              exit(2)
+          }
+          print("GPU_NAME=\(device.name)")
+
+          let libURL = URL(fileURLWithPath: "/tmp/qa41-metal/add_mac.metallib")
+          let library = try device.makeLibrary(URL: libURL)
+          guard let fn = library.makeFunction(name: "vec_add") else {
+              fputs("NO_KERNEL_FN\n", stderr)
+              exit(3)
+          }
+          let pipeline = try device.makeComputePipelineState(function: fn)
+          guard let queue = device.makeCommandQueue() else {
+              fputs("NO_CMD_QUEUE\n", stderr)
+              exit(4)
+          }
+
+          let count = 1024
+          let byteCount = count * MemoryLayout<Float>.stride
+          guard let bufA = device.makeBuffer(length: byteCount, options: .storageModeShared),
+                let bufB = device.makeBuffer(length: byteCount, options: .storageModeShared),
+                let bufOut = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+              fputs("NO_BUFFERS\n", stderr)
+              exit(5)
+          }
+
+          let ptrA = bufA.contents().bindMemory(to: Float.self, capacity: count)
+          let ptrB = bufB.contents().bindMemory(to: Float.self, capacity: count)
+          for i in 0..<count {
+              ptrA[i] = Float(i)
+              ptrB[i] = Float(i * 2 + 1)
+          }
+
+          let cmd = queue.makeCommandBuffer()!
+          let enc = cmd.makeComputeCommandEncoder()!
+          enc.setComputePipelineState(pipeline)
+          enc.setBuffer(bufA, offset: 0, index: 0)
+          enc.setBuffer(bufB, offset: 0, index: 1)
+          enc.setBuffer(bufOut, offset: 0, index: 2)
+          let grid = MTLSize(width: count, height: 1, depth: 1)
+          let tg = MTLSize(width: min(pipeline.maxTotalThreadsPerThreadgroup, count), height: 1, depth: 1)
+          enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+          enc.endEncoding()
+          cmd.commit()
+          cmd.waitUntilCompleted()
+
+          if let err = cmd.error {
+              fputs("GPU_CMD_ERR=\(err)\n", stderr)
+              exit(6)
+          }
+
+          let ptrOut = bufOut.contents().bindMemory(to: Float.self, capacity: count)
+          var mismatches = 0
+          for i in 0..<count {
+              let expected = Float(i) + Float(i * 2 + 1)
+              if ptrOut[i] != expected {
+                  mismatches += 1
+              }
+          }
+          print("GPU_COMPUTE_COUNT=\(count) MISMATCHES=\(mismatches) SAMPLE_LAST=\(ptrOut[count - 1])")
+          if mismatches != 0 { exit(7) }
+          print("METAL_GPU_COMPUTE_OK=YES")
+          EOF
+
+          T2=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          swiftc -framework Metal -framework Foundation /tmp/qa41-metal/run_gpu.swift -o /tmp/qa41-metal/run_gpu
+          /tmp/qa41-metal/run_gpu
+          T3=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "METAL_GPU_RUN_MS=$((T3 - T2))"
