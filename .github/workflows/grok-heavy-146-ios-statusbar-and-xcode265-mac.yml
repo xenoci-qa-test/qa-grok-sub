@@ -1,0 +1,99 @@
+name: grok-heavy-146-ios-statusbar-and-xcode265-mac
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-statusbar-and-container-io:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build iOS app and test container IO status_bar override and screenshot
+        run: |
+          set -eu
+          UDID=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | last | .udid')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID" -a "$UDID" != "null"
+
+          rm -rf /tmp/h146_ios_dd
+          B0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Debug \
+            -destination "id=$UDID" \
+            -derivedDataPath /tmp/h146_ios_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h146_ios_build.log 2>&1
+          B1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((B1 - B0))"
+
+          APP_PATH="/tmp/h146_ios_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP_PATH"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          xcrun simctl install "$UDID" "$APP_PATH"
+          LAUNCH_OUT=$(xcrun simctl launch "$UDID" com.example.TODOListMVVM)
+          echo "SIM_LAUNCH_OUT=$LAUNCH_OUT"
+
+          CONTAINER=$(xcrun simctl get_app_container "$UDID" com.example.TODOListMVVM data)
+          mkdir -p "$CONTAINER/Documents"
+          printf 'heavy-146-container-io-ok\n' > "$CONTAINER/Documents/h146.txt"
+          READBACK=$(cat "$CONTAINER/Documents/h146.txt")
+          echo "CONTAINER_IO_READBACK=$READBACK"
+          test "$READBACK" = "heavy-146-container-io-ok"
+
+          xcrun simctl status_bar "$UDID" override --time 09:41 --batteryState charged --batteryLevel 100
+          xcrun simctl io "$UDID" screenshot /tmp/h146_shot.png >/dev/null 2>&1
+          SHOT_BYTES=$(stat -f%z /tmp/h146_shot.png)
+          echo "SIM_SCREENSHOT_BYTES=$SHOT_BYTES"
+          test "$SHOT_BYTES" -gt 1000
+          xcrun simctl status_bar "$UDID" clear
+
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM 2>/dev/null || true
+          xcrun simctl uninstall "$UDID" com.example.TODOListMVVM
+          xcrun simctl shutdown "$UDID" 2>/dev/null || true
+
+          ORPHANS=$(pgrep -x ibtoold | wc -l | tr -d ' ' || true)
+          echo "ORPHAN_IBTOOLD=$ORPHANS"
+          pkill -x ibtoold 2>/dev/null || true
+          echo "heavy-146 simctl status_bar and container IO OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_146_IOS_STATUSBAR_OK=YES"
+
+  macos-xcode-26-5-cross-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample with Xcode 26.5 DEVELOPER_DIR
+        run: |
+          set -eu
+          export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
+          XVER=$(xcodebuild -version 2>/dev/null | tr '\n' ' ')
+          echo "XCODE_26_5_RESOLVED=$XVER"
+
+          rm -rf /tmp/h146_mac_dd
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h146_mac_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h146_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_26_5_BUILD_SEC=$((M1 - M0))"
+
+          BIN="/tmp/h146_mac_dd/Build/Products/Release/MacSample.app/Contents/MacOS/MacSample"
+          test -x "$BIN"
+          echo "MACOS_BIN_FILE=$(file -b "$BIN")"
+          echo "heavy-146 Xcode 26.5 MacSample OK ($XVER)" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_146_XCODE265_OK=YES"
