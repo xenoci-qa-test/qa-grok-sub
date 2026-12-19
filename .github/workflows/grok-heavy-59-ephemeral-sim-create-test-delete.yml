@@ -22,15 +22,10 @@ jobs:
           iphones = [d for d in dt_json.get("devicetypes", []) if "iPhone" in d.get("name", "")]
           if not ios_rts or not iphones:
               sys.exit(1)
-          print(ios_rts[0]["identifier"])
-          print(iphones[-1]["identifier"])
-          print(len(ios_rts))
+          print(ios_rts[0]["identifier"], iphones[-1]["identifier"], len(ios_rts))
           PYEOF
 
-          mapfile -t PICK < <(python3 /tmp/qa59-pick.py)
-          RUNTIME_ID="${PICK[0]}"
-          DEVTYPE_ID="${PICK[1]}"
-          IOS_RT_COUNT="${PICK[2]}"
+          read -r RUNTIME_ID DEVTYPE_ID IOS_RT_COUNT < <(python3 /tmp/qa59-pick.py)
           echo "RUNTIME_ID=$RUNTIME_ID"
           echo "DEVTYPE_ID=$DEVTYPE_ID"
           echo "IOS_RT_COUNT=$IOS_RT_COUNT"
