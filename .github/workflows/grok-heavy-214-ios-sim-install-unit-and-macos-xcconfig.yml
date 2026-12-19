@@ -1,0 +1,74 @@
+name: grok-heavy-214-ios-sim-install-unit-and-macos-xcconfig
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-install-launch-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build install launch app and run unit tests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17") | .udid] | if index("C2224F16-C641-430A-9B04-01C206C62A10") then "C2224F16-C641-430A-9B04-01C206C62A10" else .[0] end')
+          test -n "${SIM_UDID}"
+          T0=$(date +%s)
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          T1=$(date +%s)
+          SIM_BOOT_SEC=$((T1 - T0))
+          rm -rf /tmp/h214_art /tmp/h214_dd
+          mkdir -p /tmp/h214_art
+          T2=$(date +%s)
+          xcodebuild build -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h214_dd CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          IOS_BUILD_SEC=$((T3 - T2))
+          APP_PATH="/tmp/h214_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "${SIM_UDID}" "${APP_PATH}"
+          xcrun simctl launch "${SIM_UDID}" com.example.TODOListMVVM
+          printf '%s' "h214-pb-token" | xcrun simctl pbcopy "${SIM_UDID}"
+          PB_OUT=$(xcrun simctl pbpaste "${SIM_UDID}")
+          test "${PB_OUT}" = "h214-pb-token"
+          xcrun simctl terminate "${SIM_UDID}" com.example.TODOListMVVM || true
+          T4=$(date +%s)
+          xcodebuild test -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h214_dd -only-testing:TODOListMVVMTests -parallel-testing-enabled NO -resultBundlePath /tmp/h214_art/h214_unit.xcresult CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          IOS_UNIT_SEC=$((T5 - T4))
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h214_art/h214_unit.xcresult)
+          IOS_PASSED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.failedTests // 0')
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" "SIM_BOOT_SEC=${SIM_BOOT_SEC}" "IOS_BUILD_SEC=${IOS_BUILD_SEC}" "PB_MATCH=YES" "IOS_UNIT_SEC=${IOS_UNIT_SEC}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "HEAVY_214_IOS_OK=YES"
+          test "${IOS_PASSED}" -ge 1
+          test "${IOS_FAILED}" -eq 0
+      - name: Upload unit xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h214-ios-unit-xcresult
+          path: /tmp/h214_art/h214_unit.xcresult
+          retention-days: 1
+
+  macos-xcconfig-release-and-otool:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MacSample with xcconfig and verify otool codesign
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h214_mac /tmp/h214_dd
+          mkdir -p /tmp/h214_mac
+          printf '%s\n' 'MARKETING_VERSION = 2.1.4' 'CURRENT_PROJECT_VERSION = 214' > /tmp/h214_mac/custom.xcconfig
+          T0=$(date +%s)
+          xcodebuild build -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h214_dd -xcconfig /tmp/h214_mac/custom.xcconfig CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          MAC_BUILD_SEC=$((T1 - T0))
+          APP_PATH="/tmp/h214_dd/Build/Products/Release/MacSample.app"
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_PATH}/Contents/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${APP_PATH}/Contents/Info.plist")
+          OTOOL_LINES=$(otool -L "${APP_PATH}/Contents/MacOS/MacSample" | wc -l | tr -d ' ')
+          codesign --force --sign - --deep "${APP_PATH}"
+          codesign --verify --deep --strict "${APP_PATH}"
+          printf '%s\n' "MAC_BUILD_SEC=${MAC_BUILD_SEC}" "SHORT_VER=${SHORT_VER}" "BUNDLE_ID=${BUNDLE_ID}" "OTOOL_LINES=${OTOOL_LINES}" "ADHOC_CODESIGN_OK=YES" "HEAVY_214_MAC_OK=YES"
