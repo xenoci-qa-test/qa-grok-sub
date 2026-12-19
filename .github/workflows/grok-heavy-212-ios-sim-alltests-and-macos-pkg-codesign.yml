@@ -1,0 +1,79 @@
+name: grok-heavy-212-ios-sim-alltests-and-macos-pkg-codesign
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-alltests-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 and run all iOS tests with coverage
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17") | .udid] | if index("C2224F16-C641-430A-9B04-01C206C62A10") then "C2224F16-C641-430A-9B04-01C206C62A10" else .[0] end')
+          test -n "${SIM_UDID}"
+          T0=$(date +%s)
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          T1=$(date +%s)
+          SIM_BOOT_SEC=$((T1 - T0))
+          rm -rf /tmp/h212_art /tmp/h212_dd
+          mkdir -p /tmp/h212_art
+          T2=$(date +%s)
+          xcodebuild build-for-testing -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h212_dd -enableCodeCoverage YES CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          IOS_BFT_SEC=$((T3 - T2))
+          T4=$(date +%s)
+          xcodebuild test-without-building -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h212_dd -enableCodeCoverage YES -parallel-testing-enabled NO -resultBundlePath /tmp/h212_art/h212_all.xcresult CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          IOS_ALL_SEC=$((T5 - T4))
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h212_art/h212_all.xcresult)
+          IOS_PASSED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.failedTests // 0')
+          IOS_LINE_COV_PCT=$(xcrun xccov view --report --json /tmp/h212_art/h212_all.xcresult | jq -r '(.lineCoverage * 10000 | round) / 100')
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" "SIM_BOOT_SEC=${SIM_BOOT_SEC}" "IOS_BFT_SEC=${IOS_BFT_SEC}" "IOS_ALL_SEC=${IOS_ALL_SEC}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "IOS_LINE_COV_PCT=${IOS_LINE_COV_PCT}" "HEAVY_212_IOS_OK=YES"
+          test "${IOS_PASSED}" -ge 4
+          test "${IOS_FAILED}" -eq 0
+      - name: Upload all-tests xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h212-ios-all-xcresult
+          path: /tmp/h212_art/h212_all.xcresult
+          retention-days: 1
+
+  macos-pkgbuild-expand-and-codesign:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive sign pkgbuild productbuild and verify expand
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h212_mac /tmp/h212_exp
+          mkdir -p /tmp/h212_mac
+          T0=$(date +%s)
+          xcodebuild archive -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -archivePath /tmp/h212_mac/MacSample.xcarchive CODE_SIGNING_ALLOWED=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym SKIP_INSTALL=NO
+          T1=$(date +%s)
+          MAC_ARCHIVE_SEC=$((T1 - T0))
+          APP_PATH="/tmp/h212_mac/MacSample.xcarchive/Products/Applications/MacSample.app"
+          codesign --force --sign - --deep "${APP_PATH}"
+          codesign --verify --deep --strict "${APP_PATH}"
+          ORIG_SHA=$(shasum -a 256 "${APP_PATH}/Contents/MacOS/MacSample" | awk '{print $1}')
+          pkgbuild --component "${APP_PATH}" --install-location /Applications /tmp/h212_mac/comp.pkg
+          productbuild --package /tmp/h212_mac/comp.pkg /tmp/h212_mac/dist.pkg
+          DIST_BYTES=$(stat -f%z /tmp/h212_mac/dist.pkg)
+          pkgutil --expand-full /tmp/h212_mac/dist.pkg /tmp/h212_exp
+          EXP_BIN=$(find /tmp/h212_exp -type f -path '*/MacSample.app/Contents/MacOS/MacSample' | awk 'NR==1{print}')
+          test -n "${EXP_BIN}"
+          EXP_SHA=$(shasum -a 256 "${EXP_BIN}" | awk '{print $1}')
+          test "${ORIG_SHA}" = "${EXP_SHA}"
+          printf '%s\n' "MAC_ARCHIVE_SEC=${MAC_ARCHIVE_SEC}" "DIST_BYTES=${DIST_BYTES}" "ORIG_SHA=${ORIG_SHA}" "EXP_SHA=${EXP_SHA}" "ADHOC_CODESIGN_OK=YES" "HEAVY_212_MAC_OK=YES"
+      - name: Upload macOS dist pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: h212-macos-dist-pkg
+          path: /tmp/h212_mac/dist.pkg
+          retention-days: 1
