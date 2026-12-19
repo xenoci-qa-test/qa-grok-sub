@@ -1,0 +1,96 @@
+name: grok-heavy-63-parallel-ios-macos-merge-artifacts
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build TODOListMVVM for iOS Simulator and package tarball
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa63-ios-dd /tmp/qa63-ios-out
+          mkdir -p /tmp/qa63-ios-out
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath /tmp/qa63-ios-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            build >/tmp/qa63-ios.log 2>&1
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_BUILD_MS=$((T1 - T0))"
+          APP="$(find /tmp/qa63-ios-dd/Build/Products -maxdepth 3 -name 'TODOListMVVM.app' | head -n 1)"
+          tar -czf /tmp/qa63-ios-out/ios-app.tar.gz -C "$(dirname "$APP")" "$(basename "$APP")"
+          shasum -a 256 /tmp/qa63-ios-out/ios-app.tar.gz | awk '{print $1}' > /tmp/qa63-ios-out/ios-app.sha256
+          cat /tmp/qa63-ios-out/ios-app.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa63-ios-artifact
+          path: /tmp/qa63-ios-out/
+          retention-days: 1
+
+  build-macos:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build MacSample for macOS Release and package tarball
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa63-mac-dd /tmp/qa63-mac-out
+          mkdir -p /tmp/qa63-mac-out
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath /tmp/qa63-mac-dd \
+            CODE_SIGN_IDENTITY="-" \
+            build >/tmp/qa63-mac.log 2>&1
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MAC_BUILD_MS=$((T1 - T0))"
+          APP="$(find /tmp/qa63-mac-dd/Build/Products -maxdepth 3 -name 'MacSample.app' | head -n 1)"
+          tar -czf /tmp/qa63-mac-out/mac-app.tar.gz -C "$(dirname "$APP")" "$(basename "$APP")"
+          shasum -a 256 /tmp/qa63-mac-out/mac-app.tar.gz | awk '{print $1}' > /tmp/qa63-mac-out/mac-app.sha256
+          cat /tmp/qa63-mac-out/mac-app.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa63-mac-artifact
+          path: /tmp/qa63-mac-out/
+          retention-days: 1
+
+  merge-verify:
+    needs: [build-ios, build-macos]
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qa63-*-artifact
+          merge-multiple: true
+          path: /tmp/qa63-merged
+
+      - name: Verify merged artifacts SHA-256 integrity
+        run: |
+          set -euo pipefail
+          ls -lh /tmp/qa63-merged
+          IOS_EXP="$(cat /tmp/qa63-merged/ios-app.sha256)"
+          IOS_GOT="$(shasum -a 256 /tmp/qa63-merged/ios-app.tar.gz | awk '{print $1}')"
+          MAC_EXP="$(cat /tmp/qa63-merged/mac-app.sha256)"
+          MAC_GOT="$(shasum -a 256 /tmp/qa63-merged/mac-app.tar.gz | awk '{print $1}')"
+          echo "IOS_SHA_MATCH=$(test "$IOS_EXP" = "$IOS_GOT" && echo YES || echo NO)"
+          echo "MAC_SHA_MATCH=$(test "$MAC_EXP" = "$MAC_GOT" && echo YES || echo NO)"
+          test "$IOS_EXP" = "$IOS_GOT"
+          test "$MAC_EXP" = "$MAC_GOT"
+          echo "MERGE_MULTIPLE_OK=YES"
