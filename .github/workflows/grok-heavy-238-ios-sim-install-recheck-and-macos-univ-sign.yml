@@ -1,0 +1,167 @@
+name: grok-heavy-238-ios-sim-install-recheck-and-macos-univ-sign
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-install-recheck-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iOS Simulator and record workspace
+        id: sim
+        run: |
+          set -euo pipefail
+          printf 'WS_PWD=%s\n' "$PWD"
+          printf 'WS_REAL=%s\n' "$(pwd -P)"
+          XCODE_VER="$(xcodebuild -version | awk 'NR==1{print $0}')"
+          printf 'XCODE_VER=%s\n' "$XCODE_VER"
+          UDID="$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | test("iPhone 17")))] | (map(select(.udid == "C2224F16-B791-45A0-AEF6-B388F19F7AF8")) + .) | .[0].udid // empty')"
+          if [ -z "$UDID" ]; then
+            UDID="$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | test("iPhone")))] | .[0].udid // empty')"
+          fi
+          if [ -z "$UDID" ]; then
+            printf 'NO_AVAILABLE_IPHONE_SIM\n'
+            exit 1
+          fi
+          SIM_NAME="$(xcrun simctl list devices available -j | jq -r --arg u "$UDID" '[.devices[] | .[] | select(.udid == $u)] | .[0].name')"
+          printf 'SIM_UDID=%s\n' "$UDID"
+          printf 'SIM_NAME=%s\n' "$SIM_NAME"
+          T0="$(date +%s)"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1="$(date +%s)"
+          printf 'SIM_BOOT_SEC=%s\n' "$((T1 - T0))"
+          printf 'udid=%s\n' "$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Build-for-testing, install, launch, screenshot, and unit test
+        run: |
+          set -euo pipefail
+          UDID="${{ steps.sim.outputs.udid }}"
+          DD="/tmp/h238-ios-dd"
+          RB="/tmp/h238-ios-unit.xcresult"
+          SHOT="/tmp/h238-launch.png"
+          rm -rf "$DD" "$RB" "$SHOT"
+          T0="$(date +%s)"
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath "$DD" \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1="$(date +%s)"
+          printf 'IOS_BFT_SEC=%s\n' "$((T1 - T0))"
+          APP_PATH="$DD/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP_PATH"
+          T2="$(date +%s)"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          T3="$(date +%s)"
+          printf 'SIM_INSTALL_SEC=%s\n' "$((T3 - T2))"
+          T4="$(date +%s)"
+          LAUNCH_OUT="$(xcrun simctl launch "$UDID" com.example.TODOListMVVM)"
+          T5="$(date +%s)"
+          printf 'LAUNCH_OUT=%s\n' "$LAUNCH_OUT"
+          printf 'SIM_LAUNCH_SEC=%s\n' "$((T5 - T4))"
+          sleep 2
+          xcrun simctl io "$UDID" screenshot "$SHOT"
+          SHOT_BYTES="$(stat -f%z "$SHOT")"
+          printf 'SHOT_BYTES=%s\n' "$SHOT_BYTES"
+          test "$SHOT_BYTES" -gt 1000
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+          xcrun simctl uninstall "$UDID" com.example.TODOListMVVM
+          T6="$(date +%s)"
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath "$DD" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RB"
+          T7="$(date +%s)"
+          printf 'IOS_TEST_SEC=%s\n' "$((T7 - T6))"
+          SUMMARY_JSON="$(xcrun xcresulttool get test-results summary --path "$RB")"
+          PASSED="$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')"
+          FAILED="$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')"
+          printf 'IOS_PASSED=%s\n' "$PASSED"
+          printf 'IOS_FAILED=%s\n' "$FAILED"
+          test "$PASSED" -ge 1
+          test "$FAILED" -eq 0
+          mkdir -p /tmp/h238-ios-art
+          cp "$SHOT" /tmp/h238-ios-art/launch.png
+          ditto -c -k --keepParent "$RB" /tmp/h238-ios-art/ios-unit.xcresult.zip
+          printf 'HEAVY_238_IOS_OK=YES\n'
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: h238-ios-install-and-unit
+          path: /tmp/h238-ios-art
+          retention-days: 1
+
+  macos-universal-archive-codesign-and-zip:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive universal macOS app, ad-hoc codesign, verify dSYM and zip
+        run: |
+          set -euo pipefail
+          ARCH_PATH="/tmp/h238-mac.xcarchive"
+          WORK="/tmp/h238-mac-art"
+          rm -rf "$ARCH_PATH" "$WORK"
+          mkdir -p "$WORK"
+          T0="$(date +%s)"
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCH_PATH" \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1="$(date +%s)"
+          printf 'MAC_ARCHIVE_SEC=%s\n' "$((T1 - T0))"
+          APP_PATH="$ARCH_PATH/Products/Applications/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          DSYM_PATH="$ARCH_PATH/dSYMs/MacSample.app.dSYM"
+          test -x "$BIN_PATH"
+          test -d "$DSYM_PATH"
+          ARCHS_OUT="$(lipo -archs "$BIN_PATH")"
+          printf 'MAC_ARCHS=%s\n' "$ARCHS_OUT"
+          printf '%s\n' "$ARCHS_OUT" | grep -q 'arm64'
+          printf '%s\n' "$ARCHS_OUT" | grep -q 'x86_64'
+          BIN_UUIDS="$(dwarfdump --uuid "$BIN_PATH" | awk '{print $2}' | sort | tr '\n' ' ')"
+          DSYM_UUIDS="$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}' | sort | tr '\n' ' ')"
+          printf 'BIN_UUIDS=%s\n' "$BIN_UUIDS"
+          printf 'DSYM_UUIDS=%s\n' "$DSYM_UUIDS"
+          test -n "$BIN_UUIDS"
+          test "$BIN_UUIDS" = "$DSYM_UUIDS"
+          printf 'UUID_MATCH=YES\n'
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          printf 'CODESIGN_OK=YES\n'
+          ZIP_PATH="$WORK/MacSample-universal.zip"
+          ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+          unzip -tqq "$ZIP_PATH"
+          ZIP_BYTES="$(stat -f%z "$ZIP_PATH")"
+          ZIP_SHA="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          printf 'ZIP_BYTES=%s\n' "$ZIP_BYTES"
+          printf 'ZIP_SHA=%s\n' "$ZIP_SHA"
+          printf '%s\n' "$ZIP_SHA" > "$WORK/MacSample-universal.zip.sha256"
+          printf 'HEAVY_238_MAC_OK=YES\n'
+
+      - name: Upload macOS universal zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h238-macos-universal-zip
+          path: /tmp/h238-mac-art
+          retention-days: 1
