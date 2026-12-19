@@ -1,0 +1,54 @@
+name: grok-heavy-10-archive-network
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-archive-and-toolchain:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check preinstalled CI toolchains and network speed
+        run: |
+          set -euo pipefail
+          echo "=== TOOLCHAIN ==="
+          for cmd in xcodebuild swift git brew pod fastlane carthage tuist xcodegen node npm ruby bundle python3 gh; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+              ver=$("$cmd" --version 2>&1 | head -n 1 || true)
+              echo "OK   $cmd: $ver"
+            else
+              echo "MISS $cmd"
+            fi
+          done
+          echo "=== NETWORK SPEED ==="
+          curl -sS -o /dev/null -w "CF_25MB_DL_BYTES=%{size_download} TIME=%{time_total}s SPEED_BPS=%{speed_download}\n" \
+            "https://speed.cloudflare.com/__down?bytes=26214400" || true
+          curl -sS -o /dev/null -w "GH_API_TTFB=%{time_starttransfer}s TOTAL=%{time_total}s HTTP=%{http_code}\n" \
+            "https://api.github.com/zen" || true
+      - name: Run xcodebuild archive (generic iOS, unsigned)
+        run: |
+          set -euo pipefail
+          rm -rf build-out TODOListMVVM.xcarchive.zip
+          mkdir -p build-out
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild archive \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "build-out/TODOListMVVM.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_ARCHIVE_MS=$((t1 - t0))"
+          ls -la build-out/TODOListMVVM.xcarchive/Products/Applications
+          ditto -c -k --sequesterRsrc --keepParent build-out/TODOListMVVM.xcarchive TODOListMVVM.xcarchive.zip
+          ls -lh TODOListMVVM.xcarchive.zip
+      - name: Upload xcarchive zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-10-xcarchive-${{ github.run_id }}
+          path: TODOListMVVM.xcarchive.zip
+          retention-days: 1
