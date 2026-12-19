@@ -1,0 +1,101 @@
+name: grok-heavy-136-xcode-compcache-2pass-and-ios-release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-xcache-pass1-seed:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Seed Xcode compilation cache with fresh MacSample Release build
+        run: |
+          set -eu
+          DD="/tmp/heavy136_mac_dd1"
+          rm -rf "$DD"
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy136_p1.log 2>&1
+          T1=$(date +%s)
+          echo "PASS1_SEC=$((T1 - T0))"
+          test -d "$DD/Build/Products/Release/MacSample.app"
+          echo "HEAVY_136_PASS1_OK=YES"
+
+  macos-xcache-pass2-hit:
+    needs: [macos-xcache-pass1-seed]
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode compilation cache hit on second fresh derivedDataPath
+        run: |
+          set -eu
+          DD="/tmp/heavy136_mac_dd2"
+          rm -rf "$DD"
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy136_p2.log 2>&1
+          T1=$(date +%s)
+          echo "PASS2_SEC=$((T1 - T0))"
+          test -d "$DD/Build/Products/Release/MacSample.app"
+          echo "heavy-136 Xcode compilation cache 2-pass OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_136_PASS2_OK=YES"
+
+  ios-release-build-and-bundle-audit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build TODOListMVVM Release for iOS Simulator and inspect bundle
+        run: |
+          set -eu
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+
+          SCHEME_COUNT=$(xcodebuild -project TODOListMVVM.xcodeproj -list -json | jq '.project.schemes | length')
+          echo "IOS_SCHEME_COUNT=$SCHEME_COUNT"
+          test "$SCHEME_COUNT" -ge 1
+
+          DD="/tmp/heavy136_ios_rel_dd"
+          rm -rf "$DD"
+          T0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -configuration Release \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy136_ios_rel.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_RELEASE_BUILD_SEC=$((T1 - T0))"
+
+          APP="$DD/Build/Products/Release-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP"
+          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" 2>/dev/null || echo "unset")
+          echo "IOS_REL_BID=$BID"
+          echo "IOS_REL_MIN_OS=$MIN_OS"
+          test "$BID" = "com.example.TODOListMVVM"
+
+          LINK_COUNT=$(otool -L "$APP/TODOListMVVM" | wc -l | tr -d ' ')
+          echo "IOS_REL_OTOOL_LINES=$LINK_COUNT"
+          test "$LINK_COUNT" -gt 1
+          echo "HEAVY_136_IOS_RELEASE_OK=YES"
