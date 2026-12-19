@@ -1,0 +1,88 @@
+name: grok-heavy-53-dual-sim-iphone-ipad-ssh
+
+on:
+  workflow_dispatch:
+
+jobs:
+  dual-sim-iphone-ipad-ssh:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify curl version, git ls-remote HTTPS, and ssh-keygen/ssh-agent/ssh-keyscan
+        run: |
+          set -euo pipefail
+          curl --version | head -n 2
+          REF="$(git ls-remote https://github.com/apple/swift-algorithms.git HEAD | awk '{print $1}')"
+          echo "GIT_LS_REMOTE_HEAD=$REF"
+          test -n "$REF"
+
+          rm -rf /tmp/qa53-ssh
+          mkdir -p /tmp/qa53-ssh
+          ssh-keygen -t ed25519 -N "" -f /tmp/qa53-ssh/id_ed25519 -C "qa53@xenoci" >/dev/null
+          eval "$(ssh-agent -s)"
+          ssh-add /tmp/qa53-ssh/id_ed25519
+          ssh-add -l | grep -q "qa53@xenoci"
+          ssh-agent -k >/dev/null
+
+          KS_LINES="$(ssh-keyscan -T 5 -t ed25519 github.com 2>/dev/null | grep -c 'ssh-ed25519' || true)"
+          echo "SSH_KEYSCAN_GITHUB_ED25519=$KS_LINES"
+          test "$KS_LINES" -ge 1
+          echo "SSH_AND_GIT_OK=YES"
+
+      - name: Boot iPhone + iPad simulators concurrently, capture dual screenshots, and check swap
+        run: |
+          set -euo pipefail
+          eval "$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          iphone = ipad = None
+          for rt, devs in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if not d.get("isAvailable"):
+                      continue
+                  name = d.get("name", "")
+                  if not iphone and "iPhone" in name:
+                      iphone = (d["udid"], name)
+                  if not ipad and "iPad" in name:
+                      ipad = (d["udid"], name)
+              if iphone and ipad:
+                  break
+          if not iphone or not ipad:
+              sys.exit(1)
+          print(f"IPHONE_UDID={iphone[0]}")
+          print(f"IPHONE_NAME=\"{iphone[1]}\"")
+          print(f"IPAD_UDID={ipad[0]}")
+          print(f"IPAD_NAME=\"{ipad[1]}\"")
+          ')"
+          echo "DUAL_SIM_DEVICES=$IPHONE_NAME ($IPHONE_UDID) + $IPAD_NAME ($IPAD_UDID)"
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$IPHONE_UDID" &
+          P1=$!
+          xcrun simctl boot "$IPAD_UDID" &
+          P2=$!
+          wait "$P1" || true
+          wait "$P2" || true
+
+          xcrun simctl bootstatus "$IPHONE_UDID" -b &
+          B1=$!
+          xcrun simctl bootstatus "$IPAD_UDID" -b &
+          B2=$!
+          wait "$B1"
+          wait "$B2"
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "DUAL_SIM_BOOT_MS=$((T1 - T0))"
+
+          xcrun simctl io "$IPHONE_UDID" screenshot /tmp/qa53-iphone.png
+          xcrun simctl io "$IPAD_UDID" screenshot /tmp/qa53-ipad.png
+          IP_DIM="$(sips -g pixelWidth -g pixelHeight /tmp/qa53-iphone.png | awk '/pixel/{printf "%s=%s ", $1, $2}')"
+          PD_DIM="$(sips -g pixelWidth -g pixelHeight /tmp/qa53-ipad.png | awk '/pixel/{printf "%s=%s ", $1, $2}')"
+          echo "IPHONE_SHOT bytes=$(stat -f%z /tmp/qa53-iphone.png) $IP_DIM"
+          echo "IPAD_SHOT bytes=$(stat -f%z /tmp/qa53-ipad.png) $PD_DIM"
+
+          sysctl vm.swapusage
+          xcrun simctl shutdown "$IPHONE_UDID" || true
+          xcrun simctl shutdown "$IPAD_UDID" || true
+          echo "DUAL_SIM_OK=YES"
