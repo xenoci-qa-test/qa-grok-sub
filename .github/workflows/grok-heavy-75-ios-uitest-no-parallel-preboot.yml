@@ -1,0 +1,48 @@
+name: grok-heavy-75-ios-uitest-no-parallel-preboot
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-uitest-single-sim:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run iOS UI test on prebooted single simulator without parallel clones
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ios=[(k,v) for k,v in d.items() if 'iOS' in k]; ios.sort(reverse=True); picks=[x['udid'] for _,v in ios for x in v if 'iPhone' in x.get('name','') and x.get('isAvailable')]; print(picks[0] if picks else '')")
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+
+          TB0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "SIM_PREBOOT_MS=$((TB1 - TB0))"
+
+          rm -rf "$PWD/uitest.xcresult" "$PWD/dd-ui"
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMUITests/TODOListMVVMUITests/testExample \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$PWD/dd-ui" \
+            -parallel-testing-enabled NO \
+            -maximum-concurrent-test-simulator-destinations 1 \
+            -resultBundlePath "$PWD/uitest.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "UITEST_SINGLE_MS=$((T1 - T0))"
+
+          if xcrun xcresulttool get test-results summary --path "$PWD/uitest.xcresult" > /tmp/ui-summary.json 2>/dev/null; then
+            python3 -c "import json; d=json.load(open('/tmp/ui-summary.json')); print('UITEST_SUMMARY=passed:' + str(d.get('passedTests','?')) + ' failed:' + str(d.get('failedTests','?')) + ' result:' + str(d.get('result','?')))"
+          fi
+          echo "UITEST_NO_PARALLEL_OK=YES"
+
+          xcrun simctl shutdown "$SIM_UDID" 2>/dev/null || true
+          rm -rf "$PWD/uitest.xcresult" "$PWD/dd-ui" /tmp/ui-summary.json
