@@ -1,0 +1,95 @@
+name: grok-heavy-202-ios-ui-repro-and-macos-pkg-verify
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-ui-step-split:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name == "iPhone 17" and .isAvailable == true)][0].udid')
+          test -n "$SIM_UDID"
+          test "$SIM_UDID" != "null"
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" >> "$GITHUB_ENV"
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          SIM_BOOT_SEC=$((TB1 - TB0))
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" "SIM_BOOT_SEC=${SIM_BOOT_SEC}"
+      - name: Build iOS app for testing
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h202_dd /tmp/h202_art
+          mkdir -p /tmp/h202_art
+          TBF0=$(date +%s)
+          xcodebuild build-for-testing -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "platform=iOS Simulator,id=${SIM_UDID}" -derivedDataPath /tmp/h202_dd CODE_SIGNING_ALLOWED=NO
+          TBF1=$(date +%s)
+          IOS_BFT_SEC=$((TBF1 - TBF0))
+          printf '%s\n' "IOS_BFT_SEC=${IOS_BFT_SEC}"
+      - name: Run iOS UI tests without building
+        run: |
+          set -euo pipefail
+          TT0=$(date +%s)
+          xcodebuild test-without-building -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "platform=iOS Simulator,id=${SIM_UDID}" -derivedDataPath /tmp/h202_dd -only-testing:TODOListMVVMUITests -parallel-testing-enabled NO -resultBundlePath /tmp/h202_art/h202.xcresult CODE_SIGNING_ALLOWED=NO
+          TT1=$(date +%s)
+          IOS_UI_SEC=$((TT1 - TT0))
+          printf '%s\n' "IOS_UI_SEC=${IOS_UI_SEC}"
+      - name: Capture screenshot and verify xcresult summary
+        run: |
+          set -euo pipefail
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/h202_art/ios_post_ui.png
+          SHOT_BYTES=$(stat -f%z /tmp/h202_art/ios_post_ui.png)
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h202_art/h202.xcresult)
+          IOS_PASSED=$(printf '%s' "$SUMMARY_JSON" | jq -r '.passedTests')
+          IOS_FAILED=$(printf '%s' "$SUMMARY_JSON" | jq -r '.failedTests')
+          printf '%s\n' "SHOT_BYTES=${SHOT_BYTES}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}"
+          test "$IOS_PASSED" -ge 3
+          test "$IOS_FAILED" -eq 0
+          test "$SHOT_BYTES" -gt 1000
+          printf '%s\n' "HEAVY_202_IOS_OK=YES"
+      - name: Upload iOS UI xcresult and screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: h202-ios-ui-and-shot
+          path: /tmp/h202_art
+          retention-days: 1
+
+  macos-pkgbuild-productbuild-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive MacSample build pkg and verify expanded binary sha256
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h202_mac /tmp/h202_exp
+          mkdir -p /tmp/h202_mac
+          T0=$(date +%s)
+          xcodebuild archive -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -archivePath /tmp/h202_mac/MacSample.xcarchive DEBUG_INFORMATION_FORMAT=dwarf-with-dsym SKIP_INSTALL=NO CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          MAC_ARCHIVE_SEC=$((T1 - T0))
+          APP_SRC="/tmp/h202_mac/MacSample.xcarchive/Products/Applications/MacSample.app"
+          ORIG_SHA=$(shasum -a 256 "$APP_SRC/Contents/MacOS/MacSample" | awk '{print $1}')
+          pkgbuild --component "$APP_SRC" --install-location /Applications --identifier dev.example.MacSample.pkg --version 2.0.2 /tmp/h202_mac/MacSample-comp.pkg
+          productbuild --package /tmp/h202_mac/MacSample-comp.pkg /tmp/h202_mac/MacSample-dist.pkg
+          DIST_BYTES=$(stat -f%z /tmp/h202_mac/MacSample-dist.pkg)
+          pkgutil --expand-full /tmp/h202_mac/MacSample-dist.pkg /tmp/h202_exp
+          EXP_BIN=$(find /tmp/h202_exp -type f -path '*/MacSample.app/Contents/MacOS/MacSample' | awk 'NR==1{print}')
+          test -f "$EXP_BIN"
+          EXP_SHA=$(shasum -a 256 "$EXP_BIN" | awk '{print $1}')
+          printf '%s\n' "MAC_ARCHIVE_SEC=${MAC_ARCHIVE_SEC}" "DIST_BYTES=${DIST_BYTES}" "ORIG_SHA=${ORIG_SHA}" "EXP_SHA=${EXP_SHA}"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf '%s\n' "HEAVY_202_MAC_OK=YES"
+      - name: Upload macOS dist pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h202-macos-dist-pkg
+          path: /tmp/h202_mac/MacSample-dist.pkg
+          retention-days: 1
