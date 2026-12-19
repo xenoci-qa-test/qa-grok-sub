@@ -1,0 +1,102 @@
+name: grok-heavy-128-ios-simctl-privacy-and-macos-sanitizers
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-privacy-and-spawn:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build install verify simctl privacy spawn and screenshot
+        run: |
+          set -eu
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+
+          DERIVED="/tmp/heavy128_ios_dd"
+          SHOT="/tmp/heavy128_screen.png"
+          rm -rf "$DERIVED" "$SHOT"
+
+          B0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -configuration Debug \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy128_build.log 2>&1
+          B1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((B1 - B0))"
+
+          APP="$DERIVED/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP"
+
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            (.devices | to_entries | map(select(.key | contains("iOS-27-2"))) | .[0].value // [])
+            + (.devices | to_entries | map(select(.key | contains("iOS"))) | map(.value[]) )
+            | map(select(.name | startswith("iPhone"))) | .[0].udid // empty
+          ')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl privacy "$UDID" grant all com.example.TODOListMVVM
+          xcrun simctl privacy "$UDID" reset all com.example.TODOListMVVM
+          echo "SIMCTL_PRIVACY_OK=YES"
+
+          LANGS=$(xcrun simctl spawn "$UDID" defaults read -g AppleLanguages | tr '\n' ' ')
+          echo "SIMCTL_SPAWN_LANGS=$LANGS"
+          test -n "$LANGS"
+
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM >/tmp/heavy128_launch.log 2>&1
+          sleep 2
+          xcrun simctl io "$UDID" screenshot "$SHOT"
+          SHOT_BYTES=$(wc -c < "$SHOT" | tr -d ' ')
+          echo "SCREENSHOT_BYTES=$SHOT_BYTES"
+          test "$SHOT_BYTES" -gt 1000
+
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$UDID" || true
+          ORPHAN_IBTOOLD=$(pgrep ibtoold 2>/dev/null | wc -l | tr -d ' ')
+          echo "ORPHAN_IBTOOLD=$ORPHAN_IBTOOLD"
+          echo "HEAVY_128_SIMCTL_PRIVACY_OK=YES"
+
+  macos-clang-sanitizers:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile and run ASan UBSan and TSan binaries
+        run: |
+          set -eu
+          WORK="/tmp/heavy128_san"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          printf '#include <stdio.h>\n#include <stdlib.h>\nint main(void){int *p=malloc(16*sizeof(int));for(int i=0;i<16;i++)p[i]=i*2;int s=0;for(int i=0;i<16;i++)s+=p[i];free(p);printf("ASAN_SUM=%%d\\n",s);return s==240?0:1;}\n' > "$WORK/asan.c"
+          clang -O1 -g -fsanitize=address,undefined "$WORK/asan.c" -o "$WORK/asan_bin"
+          "$WORK/asan_bin"
+          echo "ASAN_LIPO=$(lipo -info "$WORK/asan_bin")"
+
+          printf '#include <stdio.h>\n#include <pthread.h>\nstatic pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER;\nstatic int c=0;\nstatic void* fn(void* a){(void)a;for(int i=0;i<1000;i++){pthread_mutex_lock(&m);c++;pthread_mutex_unlock(&m);}return NULL;}\nint main(void){pthread_t t1,t2;pthread_create(&t1,NULL,fn,NULL);pthread_create(&t2,NULL,fn,NULL);pthread_join(t1,NULL);pthread_join(t2,NULL);printf("TSAN_COUNT=%%d\\n",c);return c==2000?0:1;}\n' > "$WORK/tsan.c"
+          clang -O1 -g -fsanitize=thread "$WORK/tsan.c" -o "$WORK/tsan_bin" -lpthread
+          "$WORK/tsan_bin"
+          echo "TSAN_LIPO=$(lipo -info "$WORK/tsan_bin")"
+
+          echo "heavy-128 ASan UBSan TSan OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_128_SANITIZERS_OK=YES"
