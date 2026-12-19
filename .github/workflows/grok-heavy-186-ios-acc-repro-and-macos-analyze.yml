@@ -1,0 +1,92 @@
+name: grok-heavy-186-ios-acc-repro-and-macos-analyze
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-accessibility-repro-check:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 toggle accessibility and run coverage unit test
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h186_ios.xcresult /tmp/h186_acc.png
+          UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; c=[x["udid"] for r,xs in d.items() if "iOS" in r for x in xs if x["name"]=="iPhone 17"]; print(c[0] if c else "")')
+          test -n "$UDID"
+          printf '%s\n' "SIM_UDID=$UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+          xcrun simctl ui "$UDID" content_size extra-large
+          xcrun simctl ui "$UDID" increase_contrast enabled
+          xcrun simctl io "$UDID" screenshot /tmp/h186_acc.png
+          ACC_BYTES=$(stat -f%z /tmp/h186_acc.png)
+          printf '%s\n' "ACC_SHOT_BYTES=$ACC_BYTES"
+          test "$ACC_BYTES" -gt 10000
+          xcrun simctl ui "$UDID" content_size medium
+          xcrun simctl ui "$UDID" increase_contrast disabled
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            -only-testing:TODOListMVVMTests \
+            -resultBundlePath /tmp/h186_ios.xcresult \
+            -quiet
+          T3=$(date +%s)
+          printf '%s\n' "IOS_COV_TEST_SEC=$((T3 - T2))"
+          SUMMARY=$(xcrun xcresulttool get test-results summary --path /tmp/h186_ios.xcresult | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s.get("passedTests",-1); f=s.get("failedTests",-1); print("IOS_PASSED=" + str(p) + " IOS_FAILED=" + str(f)); sys.exit(0 if (p>=1 and f==0) else 1)')
+          printf '%s\n' "$SUMMARY"
+          COV_OUT=$(xcrun xccov view --report --json /tmp/h186_ios.xcresult | python3 -c 'import json,sys; d=json.load(sys.stdin); print("IOS_LINE_COV_PCT=" + str(round(d.get("lineCoverage",0)*100,2)) + " COV_TARGETS=" + str(len(d.get("targets",[]))))')
+          printf '%s\n' "$COV_OUT"
+          printf '%s\n' "HEAVY_186_IOS_OK=YES"
+
+      - name: Upload iOS accessibility coverage xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h186-ios-acc-xcresult
+          path: /tmp/h186_ios.xcresult
+
+  macos-static-analyze-and-release-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run xcodebuild analyze and Release build verification on MacSample
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h186_mac_dd
+          T0=$(date +%s)
+          xcodebuild analyze \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -derivedDataPath /tmp/h186_mac_dd \
+            -quiet
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ANALYZE_SEC=$((T1 - T0))"
+          T2=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h186_mac_dd \
+            -quiet
+          T3=$(date +%s)
+          printf '%s\n' "MAC_REL_SEC=$((T3 - T2))"
+          APP_PATH="/tmp/h186_mac_dd/Build/Products/Release/MacSample.app"
+          test -d "$APP_PATH"
+          plutil -lint "$APP_PATH/Contents/Info.plist"
+          codesign --verify --deep --strict "$APP_PATH"
+          printf '%s\n' "MAC_REL_ARCHS=$(lipo -archs "$APP_PATH/Contents/MacOS/MacSample")"
+          printf '%s\n' "HEAVY_186_MAC_OK=YES"
