@@ -80,7 +80,7 @@ jobs:
           echo "XCODEGEN_MS=$((T1 - T0))"
 
           T2=$(python3 -c 'import time; print(int(time.time()*1000))')
-          xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS' test CODE_SIGNING_ALLOWED=NO | xcbeautify
+          xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS,arch=arm64' test CODE_SIGNING_ALLOWED=NO | xcbeautify
           T3=$(python3 -c 'import time; print(int(time.time()*1000))')
           echo "XCODEGEN_TEST_MS=$((T3 - T2))"
 
@@ -120,6 +120,14 @@ jobs:
           target 'PodDemo' do
             pod 'SwiftyJSON', '~> 5.0'
           end
+
+          post_install do |installer|
+            installer.pods_project.targets.each do |t|
+              t.build_configurations.each do |c|
+                c.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'
+              end
+            end
+          end
           EOF
 
           cd qa-pods
@@ -130,7 +138,7 @@ jobs:
           echo "POD_INSTALL_MS=$((T1 - T0))"
 
           T2=$(python3 -c 'import time; print(int(time.time()*1000))')
-          xcodebuild -workspace PodDemo.xcworkspace -scheme PodDemo -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+          xcodebuild -workspace PodDemo.xcworkspace -scheme PodDemo -destination 'platform=macOS,arch=arm64' build CODE_SIGNING_ALLOWED=NO | xcbeautify
           T3=$(python3 -c 'import time; print(int(time.time()*1000))')
           echo "POD_BUILD_MS=$((T3 - T2))"
 
@@ -151,7 +159,7 @@ jobs:
               xcodebuild(
                 project: "GenDemo.xcodeproj",
                 scheme: "GenDemo",
-                destination: "platform=macOS",
+                destination: "platform=macOS,arch=arm64",
                 build: true,
                 xcargs: "CODE_SIGNING_ALLOWED=NO"
               )
