@@ -1,0 +1,143 @@
+name: grok-heavy-242-ios-darkmode-unit-and-macos-productbuild
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-darkmode-unit-and-cov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iOS Simulator and set dark mode
+        id: sim
+        run: |
+          set -euo pipefail
+          printf 'WS_PWD=%s\n' "$PWD"
+          printf 'WS_REAL=%s\n' "$(pwd -P)"
+          UDID="$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | test("iPhone 17")))] | (map(select(.udid == "C2224F16-B791-45A0-AEF6-B388F19F7AF8")) + .) | .[0].udid // empty')"
+          if [ -z "$UDID" ]; then
+            UDID="$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | test("iPhone")))] | .[0].udid // empty')"
+          fi
+          test -n "$UDID"
+          SIM_NAME="$(xcrun simctl list devices available -j | jq -r --arg u "$UDID" '[.devices[] | .[] | select(.udid == $u)] | .[0].name')"
+          printf 'SIM_UDID=%s\n' "$UDID"
+          printf 'SIM_NAME=%s\n' "$SIM_NAME"
+          T0="$(date +%s)"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1="$(date +%s)"
+          printf 'SIM_BOOT_SEC=%s\n' "$((T1 - T0))"
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl status_bar "$UDID" override --time 09:41
+          printf 'udid=%s\n' "$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run iOS unit tests with coverage and capture dark screenshot
+        run: |
+          set -euo pipefail
+          UDID="${{ steps.sim.outputs.udid }}"
+          DD="/tmp/h242-ios-dd"
+          RB="/tmp/h242-unit.xcresult"
+          SHOT="/tmp/h242-dark.png"
+          rm -rf "$DD" "$RB" "$SHOT"
+          T0="$(date +%s)"
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath "$DD" \
+            -only-testing:TODOListMVVMTests \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RB" \
+            CODE_SIGNING_ALLOWED=NO
+          T1="$(date +%s)"
+          printf 'IOS_TEST_SEC=%s\n' "$((T1 - T0))"
+          xcrun simctl io "$UDID" screenshot "$SHOT"
+          SHOT_BYTES="$(stat -f%z "$SHOT")"
+          printf 'SHOT_BYTES=%s\n' "$SHOT_BYTES"
+          test "$SHOT_BYTES" -gt 1000
+          xcrun simctl status_bar "$UDID" clear || true
+          SUMMARY_JSON="$(xcrun xcresulttool get test-results summary --path "$RB")"
+          PASSED="$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')"
+          FAILED="$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')"
+          COV_PCT="$(xcrun xccov view --report --json "$RB" | jq -r '(.lineCoverage * 10000 | round) / 100')"
+          printf 'IOS_PASSED=%s\n' "$PASSED"
+          printf 'IOS_FAILED=%s\n' "$FAILED"
+          printf 'IOS_LINE_COV_PCT=%s\n' "$COV_PCT"
+          test "$PASSED" -ge 1
+          test "$FAILED" -eq 0
+          mkdir -p /tmp/h242-ios-art
+          cp "$SHOT" /tmp/h242-ios-art/dark.png
+          ditto -c -k --keepParent "$RB" /tmp/h242-ios-art/unit.xcresult.zip
+          printf 'HEAVY_242_IOS_OK=YES\n'
+
+      - name: Upload iOS darkmode artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h242-ios-darkmode-unit
+          path: /tmp/h242-ios-art
+          retention-days: 1
+
+  macos-archive-pkgbuild-productbuild:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive macOS app, build component and distribution pkg, verify SHA
+        run: |
+          set -euo pipefail
+          ARCH_PATH="/tmp/h242-mac.xcarchive"
+          WORK="/tmp/h242-pkg-work"
+          ART="/tmp/h242-mac-art"
+          EXP="/tmp/h242-pkg-expanded"
+          rm -rf "$ARCH_PATH" "$WORK" "$ART" "$EXP"
+          mkdir -p "$WORK" "$ART"
+          T0="$(date +%s)"
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCH_PATH" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1="$(date +%s)"
+          printf 'MAC_ARCHIVE_SEC=%s\n' "$((T1 - T0))"
+          APP_PATH="$ARCH_PATH/Products/Applications/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          DSYM_PATH="$ARCH_PATH/dSYMs/MacSample.app.dSYM"
+          test -x "$BIN_PATH"
+          test -d "$DSYM_PATH"
+          BIN_UUID="$(dwarfdump --uuid "$BIN_PATH" | awk '{print $2}' | sort | tr '\n' ' ')"
+          DSYM_UUID="$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}' | sort | tr '\n' ' ')"
+          test -n "$BIN_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          printf 'UUID_MATCH=YES\n'
+          ORIG_SHA="$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')"
+          COMP_PKG="$WORK/MacSample-component.pkg"
+          DIST_PKG="$ART/MacSample-dist-h242.pkg"
+          pkgbuild --component "$APP_PATH" --install-location /Applications --identifier dev.example.MacSample --version 1.0 "$COMP_PKG"
+          productbuild --package "$COMP_PKG" "$DIST_PKG"
+          DIST_BYTES="$(stat -f%z "$DIST_PKG")"
+          printf 'DIST_PKG_BYTES=%s\n' "$DIST_BYTES"
+          pkgutil --expand-full "$DIST_PKG" "$EXP"
+          EXP_BIN="$(find "$EXP" -type f -name MacSample | awk 'NR==1{print}')"
+          test -n "$EXP_BIN"
+          EXP_SHA="$(shasum -a 256 "$EXP_BIN" | awk '{print $1}')"
+          printf 'ORIG_SHA=%s\n' "$ORIG_SHA"
+          printf 'EXP_SHA=%s\n' "$EXP_SHA"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf 'PKG_SHA_MATCH=YES\n'
+          printf 'HEAVY_242_MAC_OK=YES\n'
+
+      - name: Upload macOS distribution pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h242-macos-dist-pkg
+          path: /tmp/h242-mac-art
+          retention-days: 1
