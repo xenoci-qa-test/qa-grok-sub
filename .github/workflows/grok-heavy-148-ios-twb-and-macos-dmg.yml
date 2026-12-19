@@ -1,0 +1,105 @@
+name: grok-heavy-148-ios-twb-and-macos-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-build-for-testing-and-twb:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run build-for-testing then test-without-building via xctestrun
+        run: |
+          set -eu
+          UDID=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | last | .udid')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID" -a "$UDID" != "null"
+
+          rm -rf /tmp/h148_dd /tmp/h148_twb.xcresult
+          B0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$UDID" \
+            -derivedDataPath /tmp/h148_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h148_bft.log 2>&1
+          B1=$(date +%s)
+          echo "IOS_BFT_SEC=$((B1 - B0))"
+
+          XCTESTRUN=$(find /tmp/h148_dd/Build/Products -name '*.xctestrun' -type f | head -n 1)
+          echo "XCTESTRUN_FOUND=$(basename "$XCTESTRUN")"
+          test -f "$XCTESTRUN"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          T0=$(date +%s)
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -destination "id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/h148_twb.xcresult >/tmp/h148_twb.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_TWB_SEC=$((T1 - T0))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h148_twb.xcresult)
+          echo "XCRESULT_RESULT=$(echo "$SUMMARY_JSON" | jq -r '.result')"
+          echo "XCRESULT_PASSED=$(echo "$SUMMARY_JSON" | jq -r '.passedTests')"
+          echo "XCRESULT_FAILED=$(echo "$SUMMARY_JSON" | jq -r '.failedTests')"
+
+          xcrun simctl shutdown "$UDID" 2>/dev/null || true
+          ORPHANS=$(pgrep -x ibtoold | wc -l | tr -d ' ' || true)
+          echo "ORPHAN_IBTOOLD=$ORPHANS"
+          pkill -x ibtoold 2>/dev/null || true
+          echo "heavy-148 iOS build-for-testing and test-without-building OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_148_TWB_OK=YES"
+
+  macos-hdiutil-dmg-create-verify-mount:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample and verify UDZO DMG create verify mount detach
+        run: |
+          set -eu
+          rm -rf /tmp/h148_mac_dd /tmp/h148_stage /tmp/h148_mac.dmg /tmp/h148_mnt
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h148_mac_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h148_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((M1 - M0))"
+
+          MAC_APP="/tmp/h148_mac_dd/Build/Products/Release/MacSample.app"
+          ORIG_SHA=$(shasum -a 256 "$MAC_APP/Contents/MacOS/MacSample" | awk '{print $1}')
+
+          mkdir -p /tmp/h148_stage /tmp/h148_mnt
+          cp -R "$MAC_APP" /tmp/h148_stage/
+
+          D0=$(date +%s)
+          hdiutil create -volname MacSample -srcfolder /tmp/h148_stage -ov -format UDZO /tmp/h148_mac.dmg >/tmp/h148_dmg.log 2>&1
+          hdiutil verify /tmp/h148_mac.dmg >/tmp/h148_dmg_verify.log 2>&1
+          D1=$(date +%s)
+          DMG_BYTES=$(stat -f%z /tmp/h148_mac.dmg)
+          echo "DMG_CREATE_VERIFY_SEC=$((D1 - D0)) DMG_BYTES=$DMG_BYTES"
+
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/h148_mnt /tmp/h148_mac.dmg >/tmp/h148_dmg_attach.log 2>&1
+          MOUNT_SHA=$(shasum -a 256 /tmp/h148_mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h148_mnt >/dev/null 2>&1 || hdiutil detach -force /tmp/h148_mnt >/dev/null 2>&1
+          echo "DMG_SHA_MATCH=$([ "$ORIG_SHA" = "$MOUNT_SHA" ] && echo YES || echo NO)"
+          test "$ORIG_SHA" = "$MOUNT_SHA"
+
+          echo "heavy-148 macOS UDZO DMG (${DMG_BYTES} B) verified" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_148_DMG_OK=YES"
