@@ -1,0 +1,105 @@
+name: grok-heavy-69-ios-sim-install-launch-deeplink-fastlane
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-e2e-and-tooling:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check swiftlint xcbeautify fastlane and pod tooling
+        run: |
+          if command -v swiftlint >/dev/null 2>&1; then
+            echo "SWIFTLINT_VER=$(swiftlint version)"
+            LINT_OUT=$(swiftlint lint --quiet 2>&1 || true)
+            LINT_LINES=$(printf "%s\n" "$LINT_OUT" | grep -c "warning:\|error:" || true)
+            echo "SWIFTLINT_ISSUES=$LINT_LINES"
+          else
+            echo "SWIFTLINT_STATUS=MISSING"
+          fi
+          if command -v xcbeautify >/dev/null 2>&1; then
+            echo "XCBEAUTIFY_VER=$(xcbeautify --version)"
+          else
+            echo "XCBEAUTIFY_STATUS=MISSING"
+          fi
+          if command -v fastlane >/dev/null 2>&1; then
+            echo "FASTLANE_VER=$(fastlane --version | tail -n 1)"
+          else
+            echo "FASTLANE_STATUS=MISSING"
+          fi
+          if command -v pod >/dev/null 2>&1; then
+            echo "POD_VER=$(pod --version)"
+          else
+            echo "POD_STATUS=MISSING"
+          fi
+
+      - name: Build install launch and control iOS app in simulator
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; ios=[(k,v) for k,v in d.items() if 'iOS' in k]; ios.sort(reverse=True); picks=[x['udid'] for _,v in ios for x in v if 'iPhone' in x.get('name','') and x.get('isAvailable')]; print(picks[0] if picks else '')")
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+
+          DD="$PWD/dd-e2e"
+          rm -rf "$DD"
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild build \
+              -project TODOListMVVM.xcodeproj \
+              -scheme TODOListMVVM \
+              -destination "platform=iOS Simulator,id=$SIM_UDID" \
+              -derivedDataPath "$DD" \
+              CODE_SIGNING_ALLOWED=NO | xcbeautify
+          else
+            xcodebuild build \
+              -project TODOListMVVM.xcodeproj \
+              -scheme TODOListMVVM \
+              -destination "platform=iOS Simulator,id=$SIM_UDID" \
+              -derivedDataPath "$DD" \
+              CODE_SIGNING_ALLOWED=NO
+          fi
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "IOS_BUILD_MS=$((T1 - T0))"
+
+          APP_PATH=$(find "$DD/Build/Products" -maxdepth 4 -name "TODOListMVVM.app" -type d | head -n 1)
+          echo "APP_PATH=$APP_PATH"
+          test -n "$APP_PATH"
+
+          TB0=$(python3 -c "import time; print(int(time.time()*1000))")
+          xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(python3 -c "import time; print(int(time.time()*1000))")
+          echo "SIM_BOOT_MS=$((TB1 - TB0))"
+
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          echo "SIM_INSTALL_OK=YES"
+
+          LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM)
+          echo "SIM_LAUNCH_OUT=$LAUNCH_OUT"
+
+          xcrun simctl ui "$SIM_UDID" appearance dark
+          DARK_STATE=$(xcrun simctl ui "$SIM_UDID" appearance)
+          echo "SIM_UI_APPEARANCE=$DARK_STATE"
+
+          if xcrun simctl location "$SIM_UDID" set 37.3827,126.6563; then
+            echo "SIM_LOCATION_SET_OK=YES"
+          else
+            echo "SIM_LOCATION_SET_OK=NO"
+          fi
+
+          if xcrun simctl openurl "$SIM_UDID" "https://xenoci.com"; then
+            echo "SIM_OPENURL_OK=YES"
+          else
+            echo "SIM_OPENURL_OK=NO"
+          fi
+
+          sleep 2
+          xcrun simctl terminate "$SIM_UDID" com.example.TODOListMVVM || true
+          xcrun simctl ui "$SIM_UDID" appearance light || true
+          xcrun simctl shutdown "$SIM_UDID" 2>/dev/null || true
+          rm -rf "$DD"
+          echo "IOS_E2E_CONTROL_OK=YES"
