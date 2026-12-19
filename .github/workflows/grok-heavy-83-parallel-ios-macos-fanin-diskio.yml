@@ -1,0 +1,108 @@
+name: grok-heavy-83-parallel-ios-macos-fanin-diskio
+
+on:
+  workflow_dispatch:
+
+jobs:
+  parallel-builds:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ios-sim, macos-app]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Concurrent sticky disk fsync write probe
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          echo "TARGET=$TARGET"
+          echo "PWD_P=$(pwd -P)"
+          python3 -c '
+          import os, sys, time
+          target = sys.argv[1]
+          path = f".qa-83-{target}.bin"
+          chunk = b"\x3c" * (1024 * 1024)
+          t0 = time.perf_counter()
+          with open(path, "wb") as f:
+              for _ in range(64):
+                  f.write(chunk)
+              f.flush()
+              os.fsync(f.fileno())
+          t1 = time.perf_counter()
+          os.remove(path)
+          print(f"WS_64M_FSYNC_MB_S={64.0 / (t1 - t0):.1f}")
+          ' "$TARGET"
+
+      - name: Build assigned Apple target
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          OUT_DIR="/tmp/qa-83-out-${TARGET}"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          if [ "$TARGET" = "ios-sim" ]; then
+            xcodebuild build \
+              -project TODOListMVVM.xcodeproj \
+              -scheme TODOListMVVM \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "/tmp/qa-83-dd-${TARGET}" \
+              CODE_SIGNING_ALLOWED=NO \
+              -quiet
+            BIN_PATH="/tmp/qa-83-dd-${TARGET}/Build/Products/Debug-iphonesimulator/TODOListMVVM.app/TODOListMVVM"
+          else
+            xcodebuild build \
+              -project qa-macapp/MacSample.xcodeproj \
+              -scheme MacSample \
+              -destination 'platform=macOS' \
+              -derivedDataPath "/tmp/qa-83-dd-${TARGET}" \
+              CODE_SIGNING_ALLOWED=NO \
+              -quiet
+            BIN_PATH="/tmp/qa-83-dd-${TARGET}/Build/Products/Debug/MacSample.app/Contents/MacOS/MacSample"
+          fi
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          test -f "$BIN_PATH"
+          SHA=$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')
+          BYTES=$(wc -c < "$BIN_PATH" | tr -d ' ')
+          echo "BUILD_MS=$((END_MS - START_MS))"
+          echo "BIN_BYTES=$BYTES"
+          echo "BIN_SHA256=$SHA"
+          printf '%s %s %s\n' "$TARGET" "$BYTES" "$SHA" > "$OUT_DIR/manifest.txt"
+          cp "$BIN_PATH" "$OUT_DIR/binary.bin"
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-83-${{ matrix.target }}
+          path: /tmp/qa-83-out-${{ matrix.target }}
+          retention-days: 1
+
+  fanin-verify:
+    runs-on: xenobox-macos-latest
+    needs: [parallel-builds]
+    timeout-minutes: 10
+    steps:
+      - name: Download all parallel build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/qa-83-fanin
+
+      - name: Verify both artifacts and SHA256 checksums
+        run: |
+          set -euo pipefail
+          for t in ios-sim macos-app; do
+            DIR="/tmp/qa-83-fanin/heavy-83-${t}"
+            test -f "$DIR/manifest.txt"
+            test -f "$DIR/binary.bin"
+            EXP_SHA=$(awk '{print $3}' "$DIR/manifest.txt")
+            ACT_SHA=$(shasum -a 256 "$DIR/binary.bin" | awk '{print $1}')
+            echo "VERIFY_${t}_EXP=$EXP_SHA"
+            echo "VERIFY_${t}_ACT=$ACT_SHA"
+            test "$EXP_SHA" = "$ACT_SHA"
+          done
+          echo "FANIN_VERIFY_OK=YES"
+          echo "HEAVY_83_ALL_OK=YES"
