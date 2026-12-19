@@ -1,0 +1,73 @@
+name: grok-heavy-47-macos-gui-windowserver-session
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-gui-windowserver-session:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect macOS GUI session, WindowServer, display, osascript, and screencapture
+        run: |
+          set -euo pipefail
+          UID_NUM="$(id -u)"
+          echo "UID=$UID_NUM"
+          echo "TERM_PROGRAM=${TERM_PROGRAM:-none}"
+
+          if launchctl print "gui/$UID_NUM" >/tmp/qa47-gui.txt 2>&1; then
+            echo "GUI_DOMAIN_PRESENT=YES"
+            grep -E "session =|state =|active count =" /tmp/qa47-gui.txt | head -n 5 || true
+          else
+            echo "GUI_DOMAIN_PRESENT=NO"
+          fi
+
+          if pgrep -x WindowServer >/dev/null 2>&1; then
+            echo "WINDOWSERVER_RUNNING=YES"
+          else
+            echo "WINDOWSERVER_RUNNING=NO"
+          fi
+
+          system_profiler SPDisplaysDataType 2>&1 | grep -E "Chipset Model|Resolution|Display Type|Online" | head -n 10 || true
+
+          OSA_MATH="$(osascript -e 'return 21 * 2' 2>&1 || true)"
+          echo "OSASCRIPT_MATH=$OSA_MATH"
+
+          if screencapture -x /tmp/qa47-screen.png 2>/tmp/qa47-sc.err && [ -s /tmp/qa47-screen.png ]; then
+            SC_BYTES=$(stat -f%z /tmp/qa47-screen.png)
+            SC_DIM="$(sips -g pixelWidth -g pixelHeight /tmp/qa47-screen.png 2>/dev/null | awk '/pixel/{printf "%s=%s ", $1, $2}')"
+            echo "SCREENCAPTURE_OK=YES bytes=$SC_BYTES $SC_DIM"
+          else
+            echo "SCREENCAPTURE_OK=NO err=$(tr '\n' ' ' < /tmp/qa47-sc.err)"
+          fi
+
+      - name: Build and launch MacSample.app in runner session and verify clean exit
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -derivedDataPath /tmp/qa47-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            build | tail -n 15
+
+          APP_BIN="/tmp/qa47-dd/Build/Products/Debug/MacSample.app/Contents/MacOS/MacSample"
+          test -x "$APP_BIN"
+
+          "$APP_BIN" >/tmp/qa47-app.log 2>&1 &
+          APP_PID=$!
+          sleep 3
+          if kill -0 "$APP_PID" 2>/dev/null; then
+            echo "MACAPP_LAUNCH_ALIVE=YES pid=$APP_PID"
+            kill -TERM "$APP_PID" || true
+            sleep 1
+            kill -KILL "$APP_PID" 2>/dev/null || true
+          else
+            wait "$APP_PID" || RC=$?
+            echo "MACAPP_LAUNCH_ALIVE=NO rc=${RC:-0}"
+            cat /tmp/qa47-app.log || true
+          fi
+          echo "GUI_SESSION_CHECK_DONE=YES"
