@@ -1,0 +1,109 @@
+name: grok-heavy-152-ios-video-and-macapp-runtime-sign
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-simctl-recordvideo-mp4:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot simulator launch app and record H.264 MP4 video
+        run: |
+          set -eu
+          UDID=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | last | .udid')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID" -a "$UDID" != "null"
+
+          rm -rf /tmp/h152_ios_dd /tmp/h152_sim.mp4
+          B0=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Debug \
+            -destination "id=$UDID" \
+            -derivedDataPath /tmp/h152_ios_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h152_ios_build.log 2>&1
+          B1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((B1 - B0))"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          xcrun simctl install "$UDID" /tmp/h152_ios_dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM >/dev/null
+
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force /tmp/h152_sim.mp4 >/tmp/h152_rec.log 2>&1 &
+          REC_PID=$!
+          trap 'kill -INT "$REC_PID" 2>/dev/null || true' EXIT
+          sleep 4
+          kill -INT "$REC_PID" 2>/dev/null || true
+          wait "$REC_PID" 2>/dev/null || true
+
+          test -f /tmp/h152_sim.mp4
+          MP4_BYTES=$(stat -f%z /tmp/h152_sim.mp4)
+          echo "SIM_VIDEO_BYTES=$MP4_BYTES"
+          echo "SIM_VIDEO_FILE=$(file -b /tmp/h152_sim.mp4)"
+          test "$MP4_BYTES" -gt 1000
+
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM 2>/dev/null || true
+          xcrun simctl uninstall "$UDID" com.example.TODOListMVVM
+          xcrun simctl shutdown "$UDID" 2>/dev/null || true
+          ORPHANS=$(pgrep -x ibtoold | wc -l | tr -d ' ' || true)
+          echo "ORPHAN_IBTOOLD=$ORPHANS"
+          pkill -x ibtoold 2>/dev/null || true
+          echo "heavy-152 iOS simctl recordVideo (${MP4_BYTES} B) OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_152_SIM_VIDEO_OK=YES"
+
+  macos-app-bundle-hardened-runtime-sign:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample and sign app bundle with Hardened Runtime
+        run: |
+          set -eu
+          KC="/tmp/h152.keychain-db"
+          trap 'security delete-keychain "$KC" 2>/dev/null || true' EXIT
+          rm -rf /tmp/h152_mac_dd /tmp/h152_sign "$KC"
+          mkdir -p /tmp/h152_sign
+
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h152_mac_dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/h152_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((M1 - M0))"
+
+          MAC_APP="/tmp/h152_mac_dd/Build/Products/Release/MacSample.app"
+          test -d "$MAC_APP"
+
+          printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=H152 MacApp Signer\n[ext]\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=codeSigning\n' > /tmp/h152_sign/cert.cnf
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config /tmp/h152_sign/cert.cnf -keyout /tmp/h152_sign/key.pem -out /tmp/h152_sign/cert.pem >/dev/null 2>&1
+          /usr/bin/openssl pkcs12 -export -inkey /tmp/h152_sign/key.pem -in /tmp/h152_sign/cert.pem -passout pass:h152p12 -out /tmp/h152_sign/id.p12
+
+          security create-keychain -p h152pass "$KC"
+          security set-keychain-settings -t 3600 -u "$KC"
+          security unlock-keychain -p h152pass "$KC"
+          security import /tmp/h152_sign/id.p12 -k "$KC" -P h152p12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k h152pass "$KC" >/dev/null
+
+          codesign --force --deep --options runtime --keychain "$KC" --sign "H152 MacApp Signer" "$MAC_APP"
+          codesign --verify --deep --strict --verbose=2 "$MAC_APP" 2>&1
+          FLAGS_LINE=$(codesign -dv --verbose=4 "$MAC_APP" 2>&1 | grep 'flags=' | awk 'NR==1')
+          echo "CODESIGN_FLAGS=$FLAGS_LINE"
+
+          security delete-keychain "$KC"
+          echo "heavy-152 MacSample.app Hardened Runtime codesign OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_152_MACAPP_SIGN_OK=YES"
