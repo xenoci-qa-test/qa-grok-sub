@@ -1,0 +1,154 @@
+name: grok-heavy-222-ios-sim-ko-install-unit-and-macos-analyze-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-ko-install-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 simulator, install app, test pasteboard, and run ko-KR unit tests
+        run: |
+          set -euo pipefail
+          CANDIDATES=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name == "iPhone 17" and .isAvailable == true) | .udid')
+          UDID=$(printf '%s\n' "$CANDIDATES" | awk '/^C2224F16/{print; found=1; exit} END{if(!found) exit 1}' || printf '%s\n' "$CANDIDATES" | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            printf '%s\n' "NO_IPHONE_17_SIM"
+            exit 1
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          rm -rf /tmp/h222-dd /tmp/h222-ios.xcresult /tmp/h222-ios-out
+          T2=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h222-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_BUILD_SEC=$((T3 - T2))"
+
+          APP_BUNDLE="/tmp/h222-dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$UDID" "$APP_BUNDLE"
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+
+          PB_TOKEN="h222-pb-${GITHUB_RUN_ID}"
+          printf '%s' "$PB_TOKEN" | xcrun simctl pbcopy "$UDID"
+          PB_READ=$(xcrun simctl pbpaste "$UDID")
+          if [ "$PB_READ" = "$PB_TOKEN" ]; then
+            printf '%s\n' "PB_MATCH=YES"
+          else
+            printf '%s\n' "PB_MATCH=NO"
+            exit 1
+          fi
+
+          T4=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -testLanguage ko \
+            -testRegion KR \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -derivedDataPath /tmp/h222-dd \
+            -resultBundlePath /tmp/h222-ios.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          printf '%s\n' "IOS_UNIT_SEC=$((T5 - T4))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h222-ios.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')
+          xcrun xccov view --report --json /tmp/h222-ios.xcresult > /tmp/h222-cov.json
+          IOS_LINE_COV_PCT=$(jq -r '((.lineCoverage // 0) * 10000 | round) / 100' /tmp/h222-cov.json)
+
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          printf '%s\n' "IOS_LINE_COV_PCT=$IOS_LINE_COV_PCT"
+          if [ "$IOS_PASSED" -lt 1 ] || [ "$IOS_FAILED" -ne 0 ]; then
+            printf '%s\n' "IOS_UNIT_ASSERT_FAILED"
+            exit 1
+          fi
+
+          mkdir -p /tmp/h222-ios-out
+          cp -R /tmp/h222-ios.xcresult /tmp/h222-cov.json /tmp/h222-ios-out/
+          printf '%s\n' "HEAVY_222_IOS_OK=YES"
+
+      - name: Upload iOS ko-KR xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h222-ios-ko-xcresult
+          path: /tmp/h222-ios-out
+
+  macos-analyze-release-and-dmg:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Analyze MacSample, build Release, create UDZO DMG, and verify mounted SHA
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h222-mac-dd /tmp/h222-dmg-src /tmp/h222-MacSample.dmg /tmp/h222-mnt
+          T0=$(date +%s)
+          xcodebuild analyze \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -derivedDataPath /tmp/h222-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ANALYZE_SEC=$((T1 - T0))"
+
+          T2=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h222-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "MAC_REL_SEC=$((T3 - T2))"
+
+          APP_PATH="/tmp/h222-mac-dd/Build/Products/Release/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          printf '%s\n' "ADHOC_CODESIGN_OK=YES"
+
+          mkdir -p /tmp/h222-dmg-src /tmp/h222-mnt
+          cp -R "$APP_PATH" /tmp/h222-dmg-src/
+          hdiutil create -volname MacSampleH222 -srcfolder /tmp/h222-dmg-src -ov -format UDZO /tmp/h222-MacSample.dmg
+          DMG_BYTES=$(stat -f%z /tmp/h222-MacSample.dmg)
+          printf '%s\n' "DMG_BYTES=$DMG_BYTES"
+
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/h222-mnt /tmp/h222-MacSample.dmg
+          ORIG_SHA=$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')
+          MNT_SHA=$(shasum -a 256 /tmp/h222-mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h222-mnt || hdiutil detach -force /tmp/h222-mnt
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "MNT_SHA=$MNT_SHA"
+          if [ "$ORIG_SHA" != "$MNT_SHA" ]; then
+            printf '%s\n' "DMG_SHA_MISMATCH"
+            exit 1
+          fi
+          printf '%s\n' "HEAVY_222_MAC_OK=YES"
+
+      - name: Upload macOS UDZO DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: h222-macos-dmg
+          path: /tmp/h222-MacSample.dmg
