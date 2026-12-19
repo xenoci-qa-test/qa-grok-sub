@@ -1,0 +1,114 @@
+name: grok-heavy-138-ios-analyze-and-macos-entitlements
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-static-analyzer-and-unit-test:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run xcodebuild analyze and iOS simulator unit tests
+        run: |
+          set -eu
+          if [ -d "/Applications/Xcode_27.2.app/Contents/Developer" ]; then
+            export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          fi
+          echo "ACTIVE_DEVELOPER_DIR=${DEVELOPER_DIR:-default}"
+
+          DD="/tmp/heavy138_ios_dd"
+          XCRESULT="/tmp/heavy138_ios.xcresult"
+          rm -rf "$DD" "$XCRESULT"
+
+          A0=$(date +%s)
+          xcodebuild analyze \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -configuration Debug \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy138_analyze.log 2>&1
+          A1=$(date +%s)
+          echo "IOS_ANALYZE_SEC=$((A1 - A0))"
+
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            (.devices | to_entries | map(select(.key | contains("iOS-27-2"))) | .[0].value // [])
+            + (.devices | to_entries | map(select(.key | contains("iOS"))) | map(.value[]) )
+            | map(select(.name | startswith("iPhone"))) | .[0].udid // empty
+          ')
+          echo "SIM_UDID=$UDID"
+          test -n "$UDID"
+
+          S0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          S1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((S1 - S0))"
+
+          T0=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "$DD" \
+            -resultBundlePath "$XCRESULT" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy138_test.log 2>&1
+          T1=$(date +%s)
+          echo "IOS_TEST_SEC=$((T1 - T0))"
+
+          RES=$(xcrun xcresulttool get test-results summary --path "$XCRESULT" | jq -r '.result // "unknown"')
+          echo "XCRESULT_RESULT=$RES"
+          test "$RES" = "Passed"
+
+          xcrun simctl shutdown "$UDID" || true
+          ORPHAN_IBTOOLD=$(pgrep ibtoold 2>/dev/null | wc -l | tr -d ' ')
+          echo "ORPHAN_IBTOOLD=$ORPHAN_IBTOOLD"
+          echo "HEAVY_138_IOS_ANALYZE_OK=YES"
+
+  macos-entitlements-codesign-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample apply sandbox entitlements and verify codesign
+        run: |
+          set -eu
+          DD="/tmp/heavy138_mac_dd"
+          ENT="/tmp/heavy138_ent.plist"
+          rm -rf "$DD" "$ENT"
+
+          M0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath "$DD" \
+            CODE_SIGNING_ALLOWED=NO >/tmp/heavy138_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((M1 - M0))"
+
+          APP="$DD/Build/Products/Release/MacSample.app"
+          test -d "$APP"
+
+          /usr/libexec/PlistBuddy -c "Add :com.apple.security.app-sandbox bool true" "$ENT"
+          codesign --force --deep --sign - --entitlements "$ENT" "$APP"
+          codesign --verify --deep --strict "$APP"
+          echo "CODESIGN_STRICT_OK=YES"
+
+          DUMP=$(codesign -d --entitlements :- "$APP" 2>/dev/null)
+          echo "$DUMP" | grep -q "com.apple.security.app-sandbox"
+          echo "ENTITLEMENTS_DUMP_OK=YES"
+
+          MACHO_ARCH=$(otool -hv "$APP/Contents/MacOS/MacSample" | awk 'NR==4 {print $2}')
+          echo "MACHO_CPUTYPE=$MACHO_ARCH"
+
+          echo "heavy-138 iOS analyze and macOS entitlements codesign OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_138_MACOS_ENTITLEMENTS_OK=YES"
