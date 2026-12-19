@@ -1,0 +1,68 @@
+name: grok-heavy-156-ios-3way-unit-archive-fsync
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-unit-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 and run TODOListMVVMTests
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17") | .udid' | sed -n '1p')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T1 - T0))"
+          rm -rf /tmp/h156_unit.xcresult
+          T2=$(date +%s)
+          xcodebuild -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -sdk iphonesimulator -destination "id=$SIM_UDID" -only-testing:TODOListMVVMTests -parallel-testing-enabled NO -resultBundlePath /tmp/h156_unit.xcresult test > /tmp/h156_unit.log 2>&1
+          T3=$(date +%s)
+          echo "IOS_UNIT_SEC=$((T3 - T2))"
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h156_unit.xcresult)
+          echo "$SUMMARY_JSON" | jq -r '"XCRESULT_RESULT=" + .result + " PASSED=" + (.passedTests|tostring) + " FAILED=" + (.failedTests|tostring)'
+          test "$(echo "$SUMMARY_JSON" | jq -r '.result')" = "Passed"
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_156_IOS_UNIT_OK=YES"
+
+  macos-archive-and-dsym-uuid:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive MacSample and verify dSYM UUID match
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h156_mac.xcarchive
+          T0=$(date +%s)
+          xcodebuild -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -archivePath /tmp/h156_mac.xcarchive CODE_SIGNING_ALLOWED=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym archive > /tmp/h156_arch.log 2>&1
+          T1=$(date +%s)
+          echo "MACOS_ARCHIVE_SEC=$((T1 - T0))"
+          APP_BIN="/tmp/h156_mac.xcarchive/Products/Applications/MacSample.app/Contents/MacOS/MacSample"
+          DSYM_PATH="/tmp/h156_mac.xcarchive/dSYMs/MacSample.app.dSYM"
+          test -f "$APP_BIN"
+          test -d "$DSYM_PATH"
+          BIN_UUID=$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_PATH" | awk '{print $2}')
+          echo "BIN_UUID=$BIN_UUID"
+          echo "DSYM_UUID=$DSYM_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          echo "HEAVY_156_ARCHIVE_OK=YES"
+
+  macos-thread-sha256-and-fsync:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run 4-thread SHA256 stress and fsync latency bench
+        run: |
+          set -euo pipefail
+          python3 -c 'import concurrent.futures as cf, hashlib, time; t0 = time.monotonic(); work = lambda i: hashlib.sha256(bytes([i % 256]) * (4 * 1024 * 1024)).hexdigest()[:12]; res = list(cf.ThreadPoolExecutor(max_workers=4).map(work, range(16))); print("MT_SHA256_SEC=" + str(round(time.monotonic() - t0, 2))); print("MT_COUNT=" + str(len(res)))'
+          python3 -c 'import os, time; ws = os.environ["GITHUB_WORKSPACE"]; def bench(path): t0 = time.monotonic(); fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644); [os.write(fd, b"x" * 4096) and os.fsync(fd) for _ in range(100)]; os.close(fd); os.unlink(path); return round((time.monotonic() - t0) * 1000, 1); t_tmp = bench("/tmp/h156_fsync.bin"); t_ws = bench(os.path.join(ws, ".h156_fsync.bin")); print("FSYNC_100_TMP_MS=" + str(t_tmp)); print("FSYNC_100_WS_MS=" + str(t_ws)); print("FSYNC_RATIO=" + str(round(t_ws / max(t_tmp, 0.1), 2)))'
+          echo "HEAVY_156_BENCH_OK=YES"
