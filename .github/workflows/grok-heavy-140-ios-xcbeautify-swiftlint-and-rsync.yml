@@ -1,0 +1,90 @@
+name: grok-heavy-140-ios-xcbeautify-swiftlint-and-rsync
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xcbeautify-swiftlint-and-fastlane:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run swiftlint check and build iOS app piped to xcbeautify
+        run: |
+          set -eu
+          FASTLANE_VER=$(fastlane --version 2>&1 | tail -n 1)
+          echo "FASTLANE_VER=$FASTLANE_VER"
+
+          set +e
+          swiftlint lint --reporter json > /tmp/heavy140_swiftlint.json 2>/dev/null
+          SL_RC=$?
+          set -e
+          SL_COUNT=$(jq 'length' /tmp/heavy140_swiftlint.json 2>/dev/null || echo 0)
+          echo "SWIFTLINT_RC=$SL_RC SWIFTLINT_ISSUES=$SL_COUNT"
+
+          B0=$(date +%s)
+          xcodebuild \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath /tmp/heavy140_ios_dd \
+            CODE_SIGNING_ALLOWED=NO \
+            build > /tmp/heavy140_ios_build.log 2>&1
+          B1=$(date +%s)
+          echo "IOS_BUILD_SEC=$((B1 - B0))"
+
+          xcbeautify < /tmp/heavy140_ios_build.log > /tmp/heavy140_ios_beautified.log
+          BEAUTIFIED_LINES=$(wc -l < /tmp/heavy140_ios_beautified.log | tr -d ' ')
+          echo "IOS_XCBEAUTIFY_LINES=$BEAUTIFIED_LINES"
+          test "$BEAUTIFIED_LINES" -gt 0
+
+          ORPHANS=$(pgrep -x ibtoold | wc -l | tr -d ' ' || true)
+          echo "ORPHAN_IBTOOLD=$ORPHANS"
+          pkill -x ibtoold 2>/dev/null || true
+          echo "HEAVY_140_IOS_XCBEAUTIFY_OK=YES"
+
+  macos-ruby-rsync-and-xcbeautify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Ruby JSON, workspace rsync mirror, and MacSample xcbeautify build
+        run: |
+          set -eu
+          ruby -rjson -e 's = JSON.generate(ok: true, n: 42); h = JSON.parse(s); puts "RUBY_JSON_OK=#{h.fetch(s.slice(2,2))}:#{h.values[1]}"'
+
+          SRC="$PWD/.heavy140_rsync_src"
+          DST="$PWD/.heavy140_rsync_dst"
+          rm -rf "$SRC" "$DST"
+          mkdir -p "$SRC/nested"
+          dd if=/dev/urandom of="$SRC/nested/data.bin" bs=1048576 count=8 2>/dev/null
+          ORIG_SHA=$(shasum -a 256 "$SRC/nested/data.bin" | awk '{print $1}')
+          rsync -a "$SRC/" "$DST/"
+          MIRROR_SHA=$(shasum -a 256 "$DST/nested/data.bin" | awk '{print $1}')
+          rm -rf "$SRC" "$DST"
+          echo "RSYNC_SHA_MATCH=$([ "$ORIG_SHA" = "$MIRROR_SHA" ] && echo YES || echo NO)"
+          test "$ORIG_SHA" = "$MIRROR_SHA"
+
+          M0=$(date +%s)
+          xcodebuild \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/heavy140_mac_dd \
+            CODE_SIGNING_ALLOWED=NO \
+            build > /tmp/heavy140_mac_build.log 2>&1
+          M1=$(date +%s)
+          echo "MACOS_BUILD_SEC=$((M1 - M0))"
+
+          xcbeautify < /tmp/heavy140_mac_build.log > /tmp/heavy140_mac_beautified.log
+          MAC_BEAUTIFIED=$(wc -l < /tmp/heavy140_mac_beautified.log | tr -d ' ')
+          echo "MACOS_XCBEAUTIFY_LINES=$MAC_BEAUTIFIED"
+          test "$MAC_BEAUTIFIED" -gt 0
+
+          echo "heavy-140 ruby rsync xcbeautify OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "HEAVY_140_MACOS_RSYNC_OK=YES"
