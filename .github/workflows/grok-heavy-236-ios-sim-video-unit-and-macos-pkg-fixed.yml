@@ -1,0 +1,138 @@
+name: grok-heavy-236-ios-sim-video-unit-and-macos-pkg-fixed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-video-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Record simulator video while running iOS unit tests
+        run: |
+          set -euo pipefail
+          printf '%s\n' "WS_PWD=$(pwd)"
+          printf '%s\n' "WS_REAL=$(pwd -P)"
+          T0=$(date +%s)
+          UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.udid == "C2224F16-B79C-4E12-8B11-7E7F26F4147E") | .udid' | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.name | test("^iPhone 17$")) | .udid' | awk 'NR==1{print}')
+          fi
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.name | test("^iPhone")) | .udid' | awk 'NR==1{print}')
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          mkdir -p /tmp/h236-ios
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force /tmp/h236-ios/sim.mp4 &
+          REC_PID=$!
+          sleep 2
+
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h236-ios/DerivedData \
+            -resultBundlePath /tmp/h236-ios/unit.xcresult \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_TEST_SEC=$((T3 - T2))"
+
+          kill -INT "$REC_PID" || true
+          wait "$REC_PID" || true
+          VID_BYTES=$(stat -f%z /tmp/h236-ios/sim.mp4)
+          printf '%s\n' "VID_BYTES=$VID_BYTES"
+          test "$VID_BYTES" -gt 10000
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h236-ios/unit.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests')
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          test "$IOS_PASSED" -ge 1
+          test "$IOS_FAILED" -eq 0
+
+          ditto -c -k --sequesterRsrc --keepParent /tmp/h236-ios/unit.xcresult /tmp/h236-ios/unit.xcresult.zip
+          printf '%s\n' "HEAVY_236_IOS_OK=YES"
+
+      - name: Upload iOS video and xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h236-ios-video-and-xcresult
+          path: |
+            /tmp/h236-ios/sim.mp4
+            /tmp/h236-ios/unit.xcresult.zip
+          retention-days: 1
+
+  macos-archive-dsym-and-pkg:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive macOS app verify dSYM UUID and pkg roundtrip
+        run: |
+          set -euo pipefail
+          printf '%s\n' "WS_PWD=$(pwd)"
+          printf '%s\n' "WS_REAL=$(pwd -P)"
+          rm -rf /tmp/h236-mac
+          mkdir -p /tmp/h236-mac/root
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath /tmp/h236-mac/MacSample.xcarchive \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((T1 - T0))"
+
+          APP_PATH="/tmp/h236-mac/MacSample.xcarchive/Products/Applications/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          DSYM_PATH="/tmp/h236-mac/MacSample.xcarchive/dSYMs/MacSample.app.dSYM"
+          BIN_UUID=$(dwarfdump --uuid "$BIN_PATH" | awk 'NR==1{print $2}')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_PATH" | awk 'NR==1{print $2}')
+          printf '%s\n' "BIN_UUID=$BIN_UUID"
+          printf '%s\n' "DSYM_UUID=$DSYM_UUID"
+          test -n "$BIN_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          printf '%s\n' "UUID_MATCH=YES"
+
+          cp -R "$APP_PATH" /tmp/h236-mac/root/
+          pkgbuild \
+            --root /tmp/h236-mac/root \
+            --identifier dev.example.MacSample \
+            --version 1.0 \
+            --install-location /Applications \
+            /tmp/h236-mac/MacSample.pkg
+          PKG_BYTES=$(stat -f%z /tmp/h236-mac/MacSample.pkg)
+          printf '%s\n' "PKG_BYTES=$PKG_BYTES"
+          test "$PKG_BYTES" -gt 1000
+
+          pkgutil --expand-full /tmp/h236-mac/MacSample.pkg /tmp/h236-mac/expanded
+          ORIG_SHA=$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')
+          EXP_SHA=$(shasum -a 256 /tmp/h236-mac/expanded/Payload/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "EXP_SHA=$EXP_SHA"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf '%s\n' "HEAVY_236_MAC_OK=YES"
+
+      - name: Upload macOS pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h236-macos-pkg
+          path: /tmp/h236-mac/MacSample.pkg
+          retention-days: 1
