@@ -1,0 +1,80 @@
+name: grok-heavy-198-ios-xc272-unit-and-macos-xcconfig-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xcode272-unit-and-cov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 on matching Xcode and run coverage unit test
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name == "iPhone 17" and .isAvailable == true)][0].udid')
+          test -n "$SIM_UDID"
+          test "$SIM_UDID" != "null"
+          printf '%s\n' "SIM_UDID=${SIM_UDID}"
+          TB0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          TB1=$(date +%s)
+          SIM_BOOT_SEC=$((TB1 - TB0))
+          printf '%s\n' "SIM_BOOT_SEC=${SIM_BOOT_SEC}"
+          rm -rf /tmp/h198.xcresult
+          TT0=$(date +%s)
+          xcodebuild test -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "platform=iOS Simulator,id=${SIM_UDID}" -only-testing:TODOListMVVMTests -parallel-testing-enabled NO -enableCodeCoverage YES -resultBundlePath /tmp/h198.xcresult CODE_SIGNING_ALLOWED=NO
+          TT1=$(date +%s)
+          IOS_COV_TEST_SEC=$((TT1 - TT0))
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h198.xcresult)
+          IOS_PASSED=$(printf '%s' "$SUMMARY_JSON" | jq -r '.passedTests')
+          IOS_FAILED=$(printf '%s' "$SUMMARY_JSON" | jq -r '.failedTests')
+          IOS_LINE_COV_PCT=$(xcrun xccov view --report --json /tmp/h198.xcresult | jq -r '(.lineCoverage * 10000 | round) / 100')
+          printf '%s\n' "IOS_COV_TEST_SEC=${IOS_COV_TEST_SEC}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "IOS_LINE_COV_PCT=${IOS_LINE_COV_PCT}"
+          test "$IOS_PASSED" -ge 1
+          test "$IOS_FAILED" -eq 0
+          printf '%s\n' "HEAVY_198_IOS_OK=YES"
+      - name: Upload iOS xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h198-ios-xcresult
+          path: /tmp/h198.xcresult
+          retention-days: 1
+
+  macos-xcconfig-build-and-dmg-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MacSample with xcconfig package DMG and verify mounted binary SHA256
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h198_dd /tmp/h198_stage /tmp/h198_out /tmp/h198_mnt
+          mkdir -p /tmp/h198_stage /tmp/h198_out /tmp/h198_mnt
+          printf '%s\n' 'MARKETING_VERSION = 2.6.0' 'CURRENT_PROJECT_VERSION = 198' > /tmp/h198_override.xcconfig
+          T0=$(date +%s)
+          xcodebuild build -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h198_dd -xcconfig /tmp/h198_override.xcconfig CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          MAC_BUILD_SEC=$((T1 - T0))
+          APP_PATH="/tmp/h198_dd/Build/Products/Release/MacSample.app"
+          test -d "$APP_PATH"
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Contents/Info.plist")
+          cp -R "$APP_PATH" /tmp/h198_stage/MacSample.app
+          hdiutil create -volname "MacSample198" -srcfolder /tmp/h198_stage -ov -format UDZO /tmp/h198_out/MacSample198.dmg
+          DMG_BYTES=$(stat -f%z /tmp/h198_out/MacSample198.dmg)
+          ORIG_SHA=$(shasum -a 256 "$APP_PATH/Contents/MacOS/MacSample" | awk '{print $1}')
+          hdiutil attach /tmp/h198_out/MacSample198.dmg -nobrowse -readonly -mountpoint /tmp/h198_mnt
+          MNT_SHA=$(shasum -a 256 /tmp/h198_mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h198_mnt -force || true
+          printf '%s\n' "MAC_BUILD_SEC=${MAC_BUILD_SEC}" "SHORT_VER=${SHORT_VER}" "BUNDLE_ID=${BUNDLE_ID}" "DMG_BYTES=${DMG_BYTES}" "ORIG_SHA=${ORIG_SHA}" "MNT_SHA=${MNT_SHA}"
+          test "$ORIG_SHA" = "$MNT_SHA"
+          printf '%s\n' "HEAVY_198_MAC_OK=YES"
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h198-macos-dmg
+          path: /tmp/h198_out/MacSample198.dmg
+          retention-days: 1
