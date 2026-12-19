@@ -1,0 +1,90 @@
+name: grok-heavy-61-macos-archive-media-codecs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-archive-media-codecs:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Archive MacSample.xcodeproj (.xcarchive) and verify bundle & Info.plist
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa61-mac.xcarchive
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -archivePath /tmp/qa61-mac.xcarchive \
+            CODE_SIGN_IDENTITY="-" \
+            archive >/tmp/qa61-archive.log 2>&1
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MACOS_ARCHIVE_MS=$((T1 - T0))"
+
+          APP="/tmp/qa61-mac.xcarchive/Products/Applications/MacSample.app"
+          test -d "$APP"
+          plutil -lint /tmp/qa61-mac.xcarchive/Info.plist
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --deep --strict "$APP"
+          ls -la /tmp/qa61-mac.xcarchive/dSYMs || true
+          echo "MACOS_ARCHIVE_OK=YES"
+
+      - name: Test macOS built-in media & document codecs (sips HEIC/JPEG, afconvert AAC, textutil DOCX)
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa61-media
+          mkdir -p /tmp/qa61-media
+
+          python3 - <<'PYEOF'
+          import math, struct, wave, zlib
+          # 1) Create a 64x64 RGBA PNG
+          w, h = 64, 64
+          raw = b"".join(b"\x00" + b"\x40\x80\xc0\xff" * w for _ in range(h))
+          def chunk(tag, data):
+              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+          with open("/tmp/qa61-media/src.png", "wb") as f:
+              f.write(png)
+          # 2) Create a 0.5s 440Hz mono 16-bit WAV
+          sr = 44100
+          with wave.open("/tmp/qa61-media/tone.wav", "w") as wf:
+              wf.setnchannels(1)
+              wf.setsampwidth(2)
+              wf.setframerate(sr)
+              frames = b"".join(struct.pack("<h", int(16000 * math.sin(2 * math.pi * 440 * i / sr))) for i in range(sr // 2))
+              wf.writeframes(frames)
+          PYEOF
+
+          sips -s format jpeg /tmp/qa61-media/src.png --out /tmp/qa61-media/out.jpg >/dev/null
+          test -s /tmp/qa61-media/out.jpg
+          echo "SIPS_JPEG_OK=YES"
+
+          if sips -s format heic /tmp/qa61-media/src.png --out /tmp/qa61-media/out.heic >/dev/null 2>&1 && test -s /tmp/qa61-media/out.heic; then
+            echo "SIPS_HEIC_OK=YES"
+          else
+            echo "SIPS_HEIC_OK=NO"
+          fi
+
+          afconvert -f m4af -d aac /tmp/qa61-media/tone.wav /tmp/qa61-media/tone.m4a
+          test -s /tmp/qa61-media/tone.m4a
+          file /tmp/qa61-media/tone.m4a
+          echo "AFCONVERT_AAC_OK=YES"
+
+          printf '<html><body><h1>XenoBox QA 61</h1><p>Codec roundtrip</p></body></html>\n' > /tmp/qa61-media/doc.html
+          textutil -convert docx /tmp/qa61-media/doc.html -output /tmp/qa61-media/doc.docx
+          textutil -convert txt /tmp/qa61-media/doc.docx -output /tmp/qa61-media/doc.txt
+          grep -q 'XenoBox QA 61' /tmp/qa61-media/doc.txt
+          echo "TEXTUTIL_DOCX_OK=YES"
+
+          for tool in ffmpeg magick convert sox; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "MEDIA_CLI_${tool}=FOUND"
+            else
+              echo "MEDIA_CLI_${tool}=MISSING"
+            fi
+          done
