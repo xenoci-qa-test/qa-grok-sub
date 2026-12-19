@@ -1,0 +1,115 @@
+name: grok-heavy-226-ios-sim-video-unit-and-macos-xcconfig-release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-video-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 simulator, record H264 video during unit tests, and verify xcresult
+        run: |
+          set -euo pipefail
+          CANDIDATES=$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name == "iPhone 17" and .isAvailable == true) | .udid')
+          UDID=$(printf '%s\n' "$CANDIDATES" | awk '/^C2224F16/{print; found=1; exit} END{if(!found) exit 1}' || printf '%s\n' "$CANDIDATES" | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            printf '%s\n' "NO_IPHONE_17_SIM"
+            exit 1
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+
+          T0=$(date +%s)
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          rm -rf /tmp/h226-dd /tmp/h226-ios.xcresult /tmp/h226-sim.mp4 /tmp/h226-ios-out
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force /tmp/h226-sim.mp4 >/tmp/h226-rec.log 2>&1 &
+          REC_PID=$!
+          sleep 2
+
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -derivedDataPath /tmp/h226-dd \
+            -resultBundlePath /tmp/h226-ios.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_TEST_SEC=$((T3 - T2))"
+
+          kill -INT "$REC_PID" || true
+          wait "$REC_PID" || true
+          VID_BYTES=$(stat -f%z /tmp/h226-sim.mp4)
+          printf '%s\n' "VID_BYTES=$VID_BYTES"
+          if [ "$VID_BYTES" -le 10000 ]; then
+            printf '%s\n' "VIDEO_TOO_SMALL"
+            exit 1
+          fi
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h226-ios.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests // 0')
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          if [ "$IOS_PASSED" -lt 1 ] || [ "$IOS_FAILED" -ne 0 ]; then
+            printf '%s\n' "IOS_TEST_ASSERT_FAILED"
+            exit 1
+          fi
+
+          mkdir -p /tmp/h226-ios-out
+          cp -R /tmp/h226-ios.xcresult /tmp/h226-sim.mp4 /tmp/h226-ios-out/
+          printf '%s\n' "HEAVY_226_IOS_OK=YES"
+
+      - name: Upload iOS simulator video and xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h226-ios-video-xcresult
+          path: /tmp/h226-ios-out
+
+  macos-xcconfig-release-and-plist:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build MacSample Release with xcconfig and verify Info.plist plus ad-hoc codesign
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h226-mac-dd /tmp/h226.xcconfig
+          printf '%s\n' 'SWIFT_OPTIMIZATION_LEVEL = -O' > /tmp/h226.xcconfig
+          printf '%s\n' 'GCC_OPTIMIZATION_LEVEL = s' >> /tmp/h226.xcconfig
+
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -xcconfig /tmp/h226.xcconfig \
+            -derivedDataPath /tmp/h226-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_BUILD_SEC=$((T1 - T0))"
+
+          APP_PATH="/tmp/h226-mac-dd/Build/Products/Release/MacSample.app"
+          PLIST_PATH="$APP_PATH/Contents/Info.plist"
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST_PATH")
+          printf '%s\n' "SHORT_VER=$SHORT_VER"
+          printf '%s\n' "BUNDLE_ID=$BUNDLE_ID"
+          if [ -z "$SHORT_VER" ] || [ "$BUNDLE_ID" != "dev.example.MacSample" ]; then
+            printf '%s\n' "PLIST_ASSERT_FAILED"
+            exit 1
+          fi
+
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          printf '%s\n' "ADHOC_CODESIGN_OK=YES"
+          printf '%s\n' "HEAVY_226_MAC_OK=YES"
