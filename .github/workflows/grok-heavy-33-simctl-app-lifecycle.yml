@@ -1,0 +1,94 @@
+name: grok-heavy-33-simctl-app-lifecycle
+
+on:
+  workflow_dispatch:
+
+jobs:
+  simctl-lifecycle:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build TODOListMVVM.app & run full simctl app lifecycle
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa33-dd /tmp/qa33-out
+          mkdir -p /tmp/qa33-out
+
+          T0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath /tmp/qa33-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "APP_BUILD_MS=$((T1 - T0))"
+
+          APP_PATH="$(find /tmp/qa33-dd/Build/Products -maxdepth 3 -name 'TODOListMVVM.app' | head -n 1)"
+          test -d "${APP_PATH}"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_PATH}/Info.plist")"
+          echo "APP_PATH=${APP_PATH} BUNDLE_ID=${BUNDLE_ID}"
+
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          ios_runtimes = sorted([k for k in data["devices"].keys() if "iOS" in k], reverse=True)
+          for rt in ios_runtimes:
+              for d in data["devices"][rt]:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          echo "SIM_UDID=${SIM_UDID}"
+
+          TB0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          TB1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIM_BOOT_MS=$((TB1 - TB0))"
+
+          TL0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          xcrun simctl install "${SIM_UDID}" "${APP_PATH}"
+          LAUNCH_OUT="$(xcrun simctl launch "${SIM_UDID}" "${BUNDLE_ID}")"
+          echo "LAUNCH_OUT=${LAUNCH_OUT}"
+          sleep 3
+
+          DATA_CONTAINER="$(xcrun simctl get_app_container "${SIM_UDID}" "${BUNDLE_ID}" data)"
+          echo "DATA_CONTAINER=${DATA_CONTAINER}"
+          test -d "${DATA_CONTAINER}"
+
+          cat <<'EOF' > /tmp/qa33-out/push.apns
+          {
+            "aps": {
+              "alert": {
+                "title": "XenoBox QA",
+                "body": "simctl push payload test"
+              },
+              "badge": 1
+            }
+          }
+          EOF
+          xcrun simctl push "${SIM_UDID}" "${BUNDLE_ID}" /tmp/qa33-out/push.apns
+          sleep 1
+
+          xcrun simctl io "${SIM_UDID}" screenshot /tmp/qa33-out/running-app.png
+          file /tmp/qa33-out/running-app.png
+          ls -lh /tmp/qa33-out/running-app.png
+
+          xcrun simctl terminate "${SIM_UDID}" "${BUNDLE_ID}"
+          xcrun simctl uninstall "${SIM_UDID}" "${BUNDLE_ID}"
+          xcrun simctl shutdown "${SIM_UDID}" || true
+          TL1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+          echo "SIMCTL_LIFECYCLE_MS=$((TL1 - TL0)) SIMCTL_LIFECYCLE_OK=YES"
+
+      - name: Upload running app screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa33-running-app-screenshot
+          path: /tmp/qa33-out/running-app.png
+          retention-days: 1
