@@ -1,0 +1,65 @@
+name: grok-heavy-85-xcode-sdks-incremental-rebuild-compare
+
+on:
+  workflow_dispatch:
+
+jobs:
+  xcode-sdks-and-incremental-compare:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit installed Xcodes and available SDKs
+        run: |
+          set -euo pipefail
+          echo "XCODE_SELECTED=$(xcode-select -p)"
+          echo "XCODE_VER=$(xcodebuild -version | tr '\n' ' ')"
+          echo "XCODE_COUNT=$(ls -d /Applications/Xcode*.app 2>/dev/null | wc -l | tr -d ' ')"
+          xcodebuild -showsdks | grep -E 'sdk ' | awk '{print "SDK=" $NF}'
+
+      - name: Compare cold and incremental xcodebuild on workspace vs tmp DerivedData
+        run: |
+          set -euo pipefail
+          SWIFT_FILE=$(find TODOListMVVM -name '*.swift' -type f | sort | awk 'NR==1{print; exit}')
+          test -n "$SWIFT_FILE"
+          echo "TOUCH_TARGET=$SWIFT_FILE"
+
+          WS_DD=".qa-dd-85"
+          TMP_DD="/tmp/qa-dd-85"
+          rm -rf "$WS_DD" "$TMP_DD"
+
+          run_build() {
+            local dd="$1"
+            local t0 t1
+            t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+            xcodebuild build \
+              -project TODOListMVVM.xcodeproj \
+              -scheme TODOListMVVM \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "$dd" \
+              CODE_SIGNING_ALLOWED=NO \
+              -quiet
+            t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+            echo $((t1 - t0))
+          }
+
+          WS_COLD=$(run_build "$WS_DD")
+          echo "WS_DD_COLD_MS=$WS_COLD"
+          printf '\n// qa-85-ws\n' >> "$SWIFT_FILE"
+          WS_INC=$(run_build "$WS_DD")
+          echo "WS_DD_INCR_MS=$WS_INC"
+          git checkout -- "$SWIFT_FILE"
+          rm -rf "$WS_DD"
+
+          TMP_COLD=$(run_build "$TMP_DD")
+          echo "TMP_DD_COLD_MS=$TMP_COLD"
+          printf '\n// qa-85-tmp\n' >> "$SWIFT_FILE"
+          TMP_INC=$(run_build "$TMP_DD")
+          echo "TMP_DD_INCR_MS=$TMP_INC"
+          git checkout -- "$SWIFT_FILE"
+          rm -rf "$TMP_DD"
+
+          echo "INCR_COMPARE_OK=YES"
+          echo "HEAVY_85_ALL_OK=YES"
