@@ -1,0 +1,144 @@
+name: grok-heavy-232-ios-sim-ko-install-unit-and-macos-analyze-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-ko-install-and-unit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preboot simulator install app verify Korean pasteboard and run unit tests
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.udid == "C2224F16-B79C-4E12-8B11-7E7F26F4147E") | .udid' | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.name | test("^iPhone 17$")) | .udid' | awk 'NR==1{print}')
+          fi
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.name | test("^iPhone")) | .udid' | awk 'NR==1{print}')
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          mkdir -p /tmp/h232-ios
+          T2=$(date +%s)
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h232-ios/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_BUILD_SEC=$((T3 - T2))"
+
+          APP_PATH="/tmp/h232-ios/DerivedData/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl launch "$UDID" com.example.TODOListMVVM
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+
+          KO_STR="제노박스-한국어-클립보드-테스트-232"
+          printf '%s' "$KO_STR" | xcrun simctl pbcopy "$UDID"
+          PB_GOT=$(xcrun simctl pbpaste "$UDID")
+          printf '%s\n' "PB_GOT=$PB_GOT"
+          test "$PB_GOT" = "$KO_STR"
+          printf '%s\n' "PB_MATCH=YES"
+
+          T4=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h232-ios/DerivedData \
+            -resultBundlePath /tmp/h232-ios/unit.xcresult \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          printf '%s\n' "IOS_UNIT_SEC=$((T5 - T4))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h232-ios/unit.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests')
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          test "$IOS_PASSED" -ge 1
+          test "$IOS_FAILED" -eq 0
+
+          COV_JSON=$(xcrun xccov view --report --json /tmp/h232-ios/unit.xcresult)
+          IOS_LINE_COV_PCT=$(printf '%s\n' "$COV_JSON" | jq -r '(.lineCoverage * 10000 | round) / 100')
+          printf '%s\n' "IOS_LINE_COV_PCT=$IOS_LINE_COV_PCT"
+
+          ditto -c -k --sequesterRsrc --keepParent /tmp/h232-ios/unit.xcresult /tmp/h232-ios/unit.xcresult.zip
+          printf '%s\n' "HEAVY_232_IOS_OK=YES"
+
+      - name: Upload iOS unit xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h232-ios-unit-xcresult
+          path: /tmp/h232-ios/unit.xcresult.zip
+          retention-days: 1
+
+  macos-analyze-release-and-dmg:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Analyze build Release macOS app and verify DMG mount
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h232-mac/stage /tmp/h232-mac/mnt
+          T0=$(date +%s)
+          xcodebuild analyze \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h232-mac/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ANALYZE_SEC=$((T1 - T0))"
+
+          T2=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/h232-mac/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "MAC_REL_SEC=$((T3 - T2))"
+
+          APP_PATH="/tmp/h232-mac/DerivedData/Build/Products/Release/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          ORIG_SHA=$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')
+
+          cp -R "$APP_PATH" /tmp/h232-mac/stage/
+          hdiutil create -volname "MacSample232" -srcfolder /tmp/h232-mac/stage -ov -format UDZO /tmp/h232-mac/MacSample.dmg
+          DMG_BYTES=$(stat -f%z /tmp/h232-mac/MacSample.dmg)
+          printf '%s\n' "DMG_BYTES=$DMG_BYTES"
+          test "$DMG_BYTES" -gt 1000
+
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/h232-mac/mnt /tmp/h232-mac/MacSample.dmg
+          MNT_SHA=$(shasum -a 256 /tmp/h232-mac/mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h232-mac/mnt
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "MNT_SHA=$MNT_SHA"
+          test "$ORIG_SHA" = "$MNT_SHA"
+          printf '%s\n' "HEAVY_232_MAC_OK=YES"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h232-macos-dmg
+          path: /tmp/h232-mac/MacSample.dmg
+          retention-days: 1
