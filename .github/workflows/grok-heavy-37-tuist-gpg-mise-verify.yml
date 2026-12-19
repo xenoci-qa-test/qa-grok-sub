@@ -13,7 +13,7 @@ jobs:
           set -euo pipefail
           tuist version
           rm -rf /tmp/qa37-tuist
-          mkdir -p /tmp/qa37-tuist/Sources
+          mkdir -p /tmp/qa37-tuist/Tuist /tmp/qa37-tuist/Sources
 
           cat <<'EOF' > /tmp/qa37-tuist/Project.swift
           import ProjectDescription
