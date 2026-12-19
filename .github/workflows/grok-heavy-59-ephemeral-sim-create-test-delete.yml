@@ -1,0 +1,83 @@
+name: grok-heavy-59-ephemeral-sim-create-test-delete
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ephemeral-sim-lifecycle:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create, clone, erase, test on, and delete ephemeral iOS simulator
+        run: |
+          set -euo pipefail
+          cat <<'PYEOF' > /tmp/qa59-pick.py
+          import json, subprocess, sys
+          rt_json = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "available", "-j"]))
+          ios_rts = [r for r in rt_json.get("runtimes", []) if r.get("isAvailable") and "iOS" in r.get("name", "")]
+          ios_rts.sort(key=lambda r: r.get("version", ""), reverse=True)
+          dt_json = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"]))
+          iphones = [d for d in dt_json.get("devicetypes", []) if "iPhone" in d.get("name", "")]
+          if not ios_rts or not iphones:
+              sys.exit(1)
+          print(ios_rts[0]["identifier"])
+          print(iphones[-1]["identifier"])
+          print(len(ios_rts))
+          PYEOF
+
+          mapfile -t PICK < <(python3 /tmp/qa59-pick.py)
+          RUNTIME_ID="${PICK[0]}"
+          DEVTYPE_ID="${PICK[1]}"
+          IOS_RT_COUNT="${PICK[2]}"
+          echo "RUNTIME_ID=$RUNTIME_ID"
+          echo "DEVTYPE_ID=$DEVTYPE_ID"
+          echo "IOS_RT_COUNT=$IOS_RT_COUNT"
+
+          UDID=""
+          CLONE_UDID=""
+          cleanup() {
+            if [ -n "$CLONE_UDID" ]; then
+              xcrun simctl shutdown "$CLONE_UDID" >/dev/null 2>&1 || true
+              xcrun simctl delete "$CLONE_UDID" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$UDID" ]; then
+              xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
+              xcrun simctl delete "$UDID" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          UDID="$(xcrun simctl create "QA59-Ephemeral" "$DEVTYPE_ID" "$RUNTIME_ID")"
+          echo "CREATED_UDID=$UDID"
+          CLONE_UDID="$(xcrun simctl clone "$UDID" "QA59-Clone")"
+          echo "CLONED_UDID=$CLONE_UDID"
+          xcrun simctl erase "$CLONE_UDID"
+          xcrun simctl delete "$CLONE_UDID"
+          CLONE_UDID=""
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_CREATE_CLONE_ERASE_DEL_MS=$((T1 - T0))"
+
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "EPHEMERAL_BOOT_MS=$((T2 - T1))"
+
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -derivedDataPath /tmp/qa59-dd \
+            CODE_SIGNING_ALLOWED=NO >/tmp/qa59-test.log 2>&1
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "EPHEMERAL_UNITTEST_MS=$((T3 - T2))"
+          grep -E 'Executed [0-9]+ tests|TEST SUCCEEDED' /tmp/qa59-test.log | tail -n 5 || true
+
+          xcrun simctl shutdown "$UDID"
+          xcrun simctl delete "$UDID"
+          UDID=""
+          rm -rf /tmp/qa59-dd
+          echo "EPHEMERAL_SIM_LIFECYCLE_OK=YES"
