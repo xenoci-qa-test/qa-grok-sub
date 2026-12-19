@@ -1,0 +1,83 @@
+name: grok-heavy-104-simctl-custom-device-app-lifecycle-e2e
+
+on:
+  workflow_dispatch:
+
+jobs:
+  simctl-custom-device-e2e:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build simulator app and run full simctl lifecycle
+        run: |
+          set -eu
+          mkdir -p /tmp/qa104-sim
+          START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -derivedDataPath /tmp/qa104-sim/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 25
+          END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BUILD_MS=$((END_MS - START_MS))"
+
+          APP_PATH="/tmp/qa104-sim/dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          test -d "$APP_PATH"
+
+          PAIR=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devs=json.load(sys.stdin)["devices"]; rts=sorted([k for k in devs if "iOS" in k and devs[k]]); rt=rts[-1]; iph=[d for d in devs[rt] if "iPhone" in d.get("name","")]; print(rt + "|" + iph[0]["deviceTypeIdentifier"])')
+          RUNTIME_ID="${PAIR%%|*}"
+          DEVTYPE_ID="${PAIR#*|}"
+          echo "SIM_RUNTIME=$RUNTIME_ID"
+          echo "SIM_DEVTYPE=$DEVTYPE_ID"
+
+          UDID=$(xcrun simctl create "QA104-Custom-iPhone" "$DEVTYPE_ID" "$RUNTIME_ID")
+          echo "QA104_UDID=$UDID" >> "$GITHUB_ENV"
+          echo "CREATED_UDID=$UDID"
+
+          BOOT_START=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          BOOT_END=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((BOOT_END - BOOT_START))"
+
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl install "$UDID" "$APP_PATH"
+          LAUNCH_OUT=$(xcrun simctl launch "$UDID" com.example.TODOListMVVM)
+          echo "LAUNCH_OUT=$LAUNCH_OUT"
+          sleep 3
+
+          CONTAINER=$(xcrun simctl get_app_container "$UDID" com.example.TODOListMVVM data)
+          echo "APP_CONTAINER_EXISTS=$(test -d "$CONTAINER" && echo YES || echo NO)"
+
+          xcrun simctl io "$UDID" screenshot /tmp/qa104-sim/screen-dark.png
+          echo "SCREENSHOT_BYTES=$(stat -f%z /tmp/qa104-sim/screen-dark.png)"
+          echo "SCREENSHOT_FILE=$(file /tmp/qa104-sim/screen-dark.png)"
+
+          xcrun simctl terminate "$UDID" com.example.TODOListMVVM || true
+          xcrun simctl shutdown "$UDID" || true
+          xcrun simctl delete "$UDID"
+          echo "SIM_DELETED=YES"
+          echo "HEAVY_104_SIMCTL_E2E_OK=YES"
+
+      - name: Cleanup custom simulator on failure
+        if: always()
+        run: |
+          if [ -n "${QA104_UDID:-}" ]; then
+            xcrun simctl shutdown "$QA104_UDID" || true
+            xcrun simctl delete "$QA104_UDID" || true
+          fi
+
+      - name: Upload dark mode simulator screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-104-sim-screenshot
+          path: /tmp/qa104-sim/screen-dark.png
+          retention-days: 1
+          if-no-files-found: ignore
