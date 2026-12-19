@@ -1,0 +1,105 @@
+name: grok-heavy-81-ios-sim-statusbar-screenshot-log-diskio
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sim-snapshot-log-and-disk-io:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Benchmark sequential 128MB disk IO on workspace vs tmp
+        run: |
+          set -euo pipefail
+          echo "PWD_P=$(pwd -P)"
+          echo "MOUNT_XENOCI=$(mount | grep -i xenoci || true)"
+          python3 -c '
+          import os, time
+
+          def bench(label, path):
+              chunk = b"\x5a" * (1024 * 1024)
+              t0 = time.perf_counter()
+              with open(path, "wb") as f:
+                  for _ in range(128):
+                      f.write(chunk)
+                  f.flush()
+                  os.fsync(f.fileno())
+              t1 = time.perf_counter()
+              total = 0
+              with open(path, "rb") as f:
+                  while True:
+                      buf = f.read(1024 * 1024)
+                      if not buf:
+                          break
+                      total += len(buf)
+              t2 = time.perf_counter()
+              os.remove(path)
+              print(f"{label}_WRITE_MB_S={128.0 / (t1 - t0):.1f}")
+              print(f"{label}_READ_MB_S={128.0 / (t2 - t1):.1f}")
+              assert total == 128 * 1024 * 1024
+
+          bench("WS_DISK", ".qa-io-81.bin")
+          bench("TMP_DISK", "/tmp/qa-io-81.bin")
+          '
+          echo "DISK_BENCH_OK=YES"
+
+      - name: Simulator status bar override screenshot and unified log
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for rt, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "SIM_UDID=$SIM_UDID"
+          BOOT_START=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          BOOT_END=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((BOOT_END - BOOT_START))"
+          xcrun simctl status_bar "$SIM_UDID" override --time 09:41 --batteryLevel 100 --wifiBars 3
+          echo "SIM_STATUSBAR_OK=YES"
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath /tmp/qa-heavy-81-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+          APP_PATH="/tmp/qa-heavy-81-dd/Build/Products/Debug-iphonesimulator/TODOListMVVM.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" com.example.TODOListMVVM
+          sleep 2
+          xcrun simctl io "$SIM_UDID" screenshot /tmp/qa-81-screen.png
+          SCREEN_BYTES=$(wc -c < /tmp/qa-81-screen.png | tr -d ' ')
+          echo "SIM_SCREENSHOT_BYTES=$SCREEN_BYTES"
+          test "$SCREEN_BYTES" -gt 1000
+          echo "SIM_SCREENSHOT_OK=YES"
+          LOG_START=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl spawn "$SIM_UDID" log show --last 15s --style compact > /tmp/qa-81-simlog.txt 2>/dev/null || true
+          LOG_END=$(python3 -c 'import time; print(int(time.time()*1000))')
+          LOG_LINES=$(wc -l < /tmp/qa-81-simlog.txt | tr -d ' ')
+          echo "SIM_LOG_SHOW_MS=$((LOG_END - LOG_START))"
+          echo "SIM_LOG_SHOW_LINES=$LOG_LINES"
+          test "$LOG_LINES" -gt 0
+          echo "SIM_LOG_SHOW_OK=YES"
+          xcrun simctl status_bar "$SIM_UDID" clear || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_81_ALL_OK=YES"
+
+      - name: Upload simulator screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-81-sim-screenshot
+          path: /tmp/qa-81-screen.png
+          retention-days: 1
