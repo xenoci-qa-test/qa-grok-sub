@@ -1,0 +1,62 @@
+name: grok-heavy-51-dotnet-android-codeql-inventory
+
+on:
+  workflow_dispatch:
+
+jobs:
+  dotnet-android-codeql-inventory:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Capture image app & brew inventory (to diff one vs 512)
+        run: |
+          set -euo pipefail
+          echo "APPS_COUNT=$(ls -1 /Applications | wc -l | tr -d ' ')"
+          echo "NON_XCODE_APPS=$(ls -1 /Applications | grep -v '^Xcode' | tr '\n' ',' | sed 's/,$//')"
+          echo "BREW_FORMULAE_COUNT=$(brew list --formula -1 2>/dev/null | wc -l | tr -d ' ')"
+          echo "BREW_CASKS_COUNT=$(brew list --cask -1 2>/dev/null | wc -l | tr -d ' ')"
+          echo "BREW_CASKS=$(brew list --cask -1 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+
+      - name: Verify .NET SDK, Android SDK/NDK, CodeQL, Azure & AWS CLIs
+        run: |
+          set -euo pipefail
+          if command -v dotnet >/dev/null 2>&1; then
+            echo "DOTNET_VER=$(dotnet --version)"
+            rm -rf /tmp/qa51-dotnet
+            mkdir -p /tmp/qa51-dotnet
+            cd /tmp/qa51-dotnet
+            dotnet new console --no-restore -o app >/dev/null
+            T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+            OUT="$(dotnet run --project app --nologo)"
+            T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+            echo "DOTNET_RUN_OUT=$OUT"
+            echo "DOTNET_RUN_MS=$((T1 - T0))"
+          else
+            echo "DOTNET_VER=MISSING"
+          fi
+
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-unset}"
+          for tool in sdkmanager adb codeql az aws gh jq yq sqlite3; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "CLI_${tool}=FOUND:$(command -v "$tool")"
+            else
+              echo "CLI_${tool}=MISSING"
+            fi
+          done
+
+      - name: Verify SQLite CLI + jq + yq JSON/YAML data pipeline
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/qa51-pipe
+          mkdir -p /tmp/qa51-pipe
+          sqlite3 /tmp/qa51-pipe/qa.db "CREATE TABLE items(id INT, name TEXT); INSERT INTO items VALUES (1,'alpha'),(2,'beta');"
+          JSON_OUT="$(sqlite3 -json /tmp/qa51-pipe/qa.db 'SELECT * FROM items ORDER BY id;')"
+          echo "SQLITE_JSON=$JSON_OUT"
+          COUNT="$(echo "$JSON_OUT" | jq 'length')"
+          SECOND="$(echo "$JSON_OUT" | yq -p json '.[1].name')"
+          echo "PIPE_COUNT=$COUNT PIPE_SECOND=$SECOND"
+          test "$COUNT" = "2"
+          test "$SECOND" = "beta"
+          echo "DATA_PIPELINE_OK=YES"
