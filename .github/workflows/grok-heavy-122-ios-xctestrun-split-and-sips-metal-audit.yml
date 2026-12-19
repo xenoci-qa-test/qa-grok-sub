@@ -1,0 +1,89 @@
+name: grok-heavy-122-ios-xctestrun-split-and-sips-metal-audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-xctestrun-build-then-test:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run build-for-testing then test-without-building via xctestrun
+        run: |
+          set -eu
+          RUNTIME=$(xcrun simctl list runtimes -j | jq -r '.runtimes[] | select(.isAvailable == true and (.identifier | contains("iOS"))) | .identifier' | sort | tail -n 1)
+          DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-18-Pro")) | .identifier' | head -n 1)
+          if [ -z "$DEVTYPE" ]; then
+            DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-17-Pro")) | .identifier' | head -n 1)
+          fi
+          UDID=$(xcrun simctl create "QA122-XCT" "$DEVTYPE" "$RUNTIME")
+          trap 'xcrun simctl shutdown "$UDID" 2>/dev/null || true; xcrun simctl delete "$UDID" 2>/dev/null || true' EXIT
+
+          rm -rf /tmp/qa122-dd
+          S_BFT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/qa122-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E_BFT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "BUILD_FOR_TESTING_MS=$((E_BFT - S_BFT))"
+
+          XCTESTRUN=$(find /tmp/qa122-dd/Build/Products -maxdepth 2 -name "*.xctestrun" | head -n 1)
+          echo "XCTESTRUN_PATH=$XCTESTRUN"
+          test -f "$XCTESTRUN"
+
+          S_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          E_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((E_BOOT - S_BOOT))"
+
+          S_TWB=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -only-testing:TODOListMVVMTests \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO
+          E_TWB=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "TEST_WITHOUT_BUILDING_MS=$((E_TWB - S_TWB))"
+          echo "HEAVY_122_XCTESTRUN_OK=YES"
+
+  macos-sips-metal-and-debug-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check MetalToolchain status sips conversion and MacSample Debug build
+        run: |
+          set -eu
+          METAL_27=$(xcrun -find metal 2>&1 || true)
+          echo "METAL_FIND_27=$METAL_27"
+          METAL_26=$(DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer xcrun -find metal 2>&1 || true)
+          echo "METAL_FIND_26=$METAL_26"
+
+          rm -rf /tmp/qa122-sips /tmp/qa122-mac-dd
+          mkdir -p /tmp/qa122-sips
+          python3 -c 'import zlib, struct; w, h = 64, 64; raw = b"".join(b"\x00" + b"\x40\x80\xff" * w for _ in range(h)); chunk = lambda t, d: struct.pack("!I", len(d)) + t + d + struct.pack("!I", zlib.crc32(t + d) & 0xffffffff); png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""); open("/tmp/qa122-sips/in.png", "wb").write(png)'
+          sips -s format jpeg -z 32 32 /tmp/qa122-sips/in.png --out /tmp/qa122-sips/out.jpg
+          echo "SIPS_OUT_BYTES=$(wc -c < /tmp/qa122-sips/out.jpg | tr -d ' ')"
+          file /tmp/qa122-sips/out.jpg
+
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -jobs 8 \
+            -derivedDataPath /tmp/qa122-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MAC_DEBUG_BUILD_MS=$((E1 - S1))"
+          echo "HEAVY_122_MAC_SIPS_OK=YES"
