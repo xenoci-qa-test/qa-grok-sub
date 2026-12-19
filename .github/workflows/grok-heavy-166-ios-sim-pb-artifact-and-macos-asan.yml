@@ -1,0 +1,77 @@
+name: grok-heavy-166-ios-sim-pb-artifact-and-macos-asan
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-pb-unit-and-artifact:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Boot iPhone 17 test clipboard and run unit tests
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.name=="iPhone 17")][0].udid')
+          echo "SIM_UDID=$SIM_UDID"
+          test -n "$SIM_UDID"
+          T0=$(date +%s)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T1=$(date +%s)
+          echo "SIM_BOOT_SEC=$((T1 - T0))"
+          printf '%s' 'H166_CLIP_OK' | xcrun simctl pbcopy "$SIM_UDID"
+          PB=$(xcrun simctl pbpaste "$SIM_UDID")
+          echo "PB_VAL=$PB"
+          test "$PB" = "H166_CLIP_OK"
+          T2=$(date +%s)
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath /tmp/h166_ios_dd \
+            -resultBundlePath /tmp/h166_ios.xcresult \
+            -parallel-testing-enabled NO \
+            -only-testing:TODOListMVVMTests \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          echo "IOS_UNIT_SEC=$((T3 - T2))"
+          xcrun xcresulttool get test-results summary --path /tmp/h166_ios.xcresult | jq -r '"XCRESULT_RESULT=\(.result) PASSED=\(.passedTests) FAILED=\(.failedTests)"'
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "HEAVY_166_IOS_OK=YES"
+      - name: Upload xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h166-ios-xcresult
+          path: /tmp/h166_ios.xcresult
+          retention-days: 1
+
+  macos-app-asan-build-and-audit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build MacSample with AddressSanitizer and verify dylib link
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          T0=$(date +%s)
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath /tmp/h166_mac_dd \
+            -enableAddressSanitizer YES \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          echo "MAC_ASAN_BUILD_SEC=$((T1 - T0))"
+          BIN="/tmp/h166_mac_dd/Build/Products/Debug/MacSample.app/Contents/MacOS/MacSample"
+          test -x "$BIN"
+          OTOOL_OUT=$(otool -L "$BIN")
+          echo "$OTOOL_OUT"
+          echo "$OTOOL_OUT" | grep -q "asan"
+          echo "ASAN_DYLIB_LINKED=YES"
+          echo "HEAVY_166_MAC_ASAN_OK=YES"
