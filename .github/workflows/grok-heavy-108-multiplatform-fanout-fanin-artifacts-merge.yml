@@ -1,0 +1,104 @@
+name: grok-heavy-108-multiplatform-fanout-fanin-artifacts-merge
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: heavy-108-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stage1-ios-release-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build iOS Release and emit manifest
+        run: |
+          set -eu
+          mkdir -p /tmp/qa108-ios
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -derivedDataPath /tmp/qa108-ios/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 25
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          BIN="/tmp/qa108-ios/dd/Build/Products/Release-iphonesimulator/TODOListMVVM.app/TODOListMVVM"
+          test -f "$BIN"
+          SHA=$(shasum -a 256 "$BIN" | awk '{print $1}')
+          BYTES=$(stat -f%z "$BIN")
+          ELAPSED=$((E1 - S1))
+          python3 -c 'import json,sys; open("/tmp/qa108-ios/ios-manifest.json","w").write(json.dumps({"platform":"ios","sha256":sys.argv[1],"bytes":int(sys.argv[2]),"build_ms":int(sys.argv[3])}))' "$SHA" "$BYTES" "$ELAPSED"
+          echo "IOS_BUILD_MS=$ELAPSED"
+          echo "IOS_BIN_SHA=$SHA"
+
+      - name: Upload iOS manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa108-ios-manifest
+          path: /tmp/qa108-ios/ios-manifest.json
+          retention-days: 1
+
+  stage1-macos-release-build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build macOS Release and emit manifest
+        run: |
+          set -eu
+          mkdir -p /tmp/qa108-mac
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa108-mac/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 25
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          BIN="/tmp/qa108-mac/dd/Build/Products/Release/MacSample.app/Contents/MacOS/MacSample"
+          test -f "$BIN"
+          SHA=$(shasum -a 256 "$BIN" | awk '{print $1}')
+          BYTES=$(stat -f%z "$BIN")
+          ELAPSED=$((E1 - S1))
+          python3 -c 'import json,sys; open("/tmp/qa108-mac/macos-manifest.json","w").write(json.dumps({"platform":"macos","sha256":sys.argv[1],"bytes":int(sys.argv[2]),"build_ms":int(sys.argv[3])}))' "$SHA" "$BYTES" "$ELAPSED"
+          echo "MACOS_BUILD_MS=$ELAPSED"
+          echo "MACOS_BIN_SHA=$SHA"
+
+      - name: Upload macOS manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa108-macos-manifest
+          path: /tmp/qa108-mac/macos-manifest.json
+          retention-days: 1
+
+  stage2-merge-and-summary:
+    needs: [stage1-ios-release-build, stage1-macos-release-build]
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and merge both platform manifests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qa108-*-manifest
+          path: /tmp/qa108-merged
+          merge-multiple: true
+
+      - name: Verify merged manifests and write GITHUB_STEP_SUMMARY
+        run: |
+          set -eu
+          ls -la /tmp/qa108-merged
+          test -f /tmp/qa108-merged/ios-manifest.json
+          test -f /tmp/qa108-merged/macos-manifest.json
+          python3 -c 'import json,os; i=json.load(open("/tmp/qa108-merged/ios-manifest.json")); m=json.load(open("/tmp/qa108-merged/macos-manifest.json")); print("MERGED_IOS=" + i["sha256"][:12] + " MERGED_MACOS=" + m["sha256"][:12]); open(os.environ["GITHUB_STEP_SUMMARY"],"a").write("## heavy-108 Multi-Platform Fan-in\n\n| Platform | Bytes | Build ms | SHA256 |\n|---|---:|---:|---|\n| iOS | " + str(i["bytes"]) + " | " + str(i["build_ms"]) + " | `" + i["sha256"][:12] + "` |\n| macOS | " + str(m["bytes"]) + " | " + str(m["build_ms"]) + " | `" + m["sha256"][:12] + "` |\n")'
+          echo "SUMMARY_BYTES=$(stat -f%z "$GITHUB_STEP_SUMMARY")"
+          echo "HEAVY_108_FANIN_OK=YES"
