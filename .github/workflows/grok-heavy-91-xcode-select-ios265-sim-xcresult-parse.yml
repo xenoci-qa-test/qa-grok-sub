@@ -1,0 +1,103 @@
+name: grok-heavy-91-xcode-select-ios265-sim-xcresult-parse
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-265-sim-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iOS 26.5 simulator and run unit tests with xcresult
+        run: |
+          set -euo pipefail
+          echo "XCODE_DEFAULT=$(xcode-select -p)"
+          xcodebuild -version
+          xcrun simctl list runtimes
+          PICK_INFO=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; pick=lambda r: [(r,x["udid"],x["name"]) for x in d.get(r,[]) if x.get("isAvailable") and "iPhone" in x.get("name","")]; r265=[k for k in sorted(d.keys()) if "iOS-26-5" in k]; u=pick(r265[0]) if r265 else []; allr=[k for k in sorted(d.keys(), reverse=True) if "iOS-" in k]; fb=[item for k in allr for item in pick(k)]; res=u[0] if u else (fb[0] if fb else ("","","")); print("|".join(res))')
+          SIM_RUNTIME=$(echo "$PICK_INFO" | cut -d'|' -f1)
+          SIM_UDID=$(echo "$PICK_INFO" | cut -d'|' -f2)
+          SIM_NAME=$(echo "$PICK_INFO" | cut -d'|' -f3)
+          echo "SIM_RUNTIME=$SIM_RUNTIME"
+          echo "SIM_UDID=$SIM_UDID"
+          echo "SIM_NAME=$SIM_NAME"
+          test -n "$SIM_UDID"
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((T1 - T0))"
+          rm -rf /tmp/heavy91.xcresult
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "id=$SIM_UDID" \
+            -only-testing:TODOListMVVMTests \
+            -parallel-testing-enabled NO \
+            -resultBundlePath /tmp/heavy91.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "UNIT_TEST_MS=$((T3 - T2))"
+          xcrun xcresulttool get test-results summary --path /tmp/heavy91.xcresult | python3 -c 'import json,sys; d=json.load(sys.stdin); print("XCRESULT_RESULT=" + str(d.get("result"))); print("XCRESULT_PASSED=" + str(d.get("passedTests"))); print("XCRESULT_FAILED=" + str(d.get("failedTests"))); print("XCRESULT_TOTAL=" + str(d.get("totalTestCount")))'
+          xcrun simctl shutdown "$SIM_UDID" || true
+          echo "IOS_265_XCRESULT_OK=YES"
+
+  xcode-select-and-macos-sign:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify xcode-select switching and macOS ad-hoc codesign
+        run: |
+          set -euo pipefail
+          ORIG_DEV=$(xcode-select -p)
+          echo "ORIG_DEV=$ORIG_DEV"
+          XCODE_COUNT=$(ls -d /Applications/Xcode*.app 2>/dev/null | wc -l | tr -d ' ')
+          echo "XCODE_COUNT=$XCODE_COUNT"
+          ls -d /Applications/Xcode*.app || true
+          if sudo -n true 2>/dev/null; then
+            SUDO_NOPASS=YES
+          else
+            SUDO_NOPASS=NO
+          fi
+          echo "SUDO_NOPASS=$SUDO_NOPASS"
+          ALT_DEV=""
+          for app in /Applications/Xcode*.app; do
+            cand="$app/Contents/Developer"
+            if [ -d "$cand" ] && [ "$cand" != "$ORIG_DEV" ]; then
+              ALT_DEV="$cand"
+              break
+            fi
+          done
+          echo "ALT_DEV=$ALT_DEV"
+          if [ -n "$ALT_DEV" ]; then
+            ALT_VER=$(DEVELOPER_DIR="$ALT_DEV" xcodebuild -version | tr '\n' ' ')
+            echo "DEVELOPER_DIR_ALT_VER=$ALT_VER"
+            if [ "$SUDO_NOPASS" = "YES" ]; then
+              sudo -n xcode-select -s "$ALT_DEV"
+              echo "AFTER_SWITCH_DEV=$(xcode-select -p)"
+              sudo -n xcode-select -s "$ORIG_DEV"
+              echo "AFTER_RESTORE_DEV=$(xcode-select -p)"
+            fi
+          fi
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/heavy91-mac-dd \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MACOS_BUILD_MS=$((T1 - T0))"
+          APP_PATH="/tmp/heavy91-mac-dd/Build/Products/Release/MacSample.app"
+          test -d "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          lipo -info "$APP_PATH/Contents/MacOS/MacSample"
+          echo "MACOS_ADHOC_SIGN_OK=YES"
