@@ -1,0 +1,114 @@
+name: grok-heavy-45-xcstrings-docc-simfeatures
+
+on:
+  workflow_dispatch:
+
+jobs:
+  xcstrings-docc-simfeatures:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check metal CLI, compile String Catalog (xcstringstool), and build DocC archive
+        run: |
+          set -euo pipefail
+          if xcrun -sdk macosx metal --version 2>&1; then
+            echo "METAL_CLI_EXEC=OK"
+          else
+            echo "METAL_CLI_EXEC=MISSING"
+          fi
+
+          rm -rf /tmp/qa45
+          mkdir -p /tmp/qa45/strings-out /tmp/qa45/Sample.docc /tmp/qa45/docc-out
+
+          cat <<'EOF' > /tmp/qa45/Localizable.xcstrings
+          {
+            "sourceLanguage": "en",
+            "strings": {
+              "greeting": {
+                "localizations": {
+                  "en": { "stringUnit": { "state": "translated", "value": "Hello, XenoCI" } },
+                  "ko": { "stringUnit": { "state": "translated", "value": "안녕하세요, 제노씨아이" } }
+                }
+              }
+            },
+            "version": "1.0"
+          }
+          EOF
+
+          xcrun xcstringstool compile \
+            /tmp/qa45/Localizable.xcstrings \
+            --output-directory /tmp/qa45/strings-out \
+            --language en --language ko
+          find /tmp/qa45/strings-out -type f
+          test -s /tmp/qa45/strings-out/ko.lproj/Localizable.strings
+          echo "XCSTRINGSTOOL_OK=YES"
+
+          cat <<'EOF' > /tmp/qa45/Sample.docc/Sample.md
+          # SampleKit
+
+          Verification catalog for DocC archive generation on XenoBox runners.
+
+          ## Topics
+
+          ### Essentials
+
+          - <doc:GettingStarted>
+          EOF
+
+          cat <<'EOF' > /tmp/qa45/Sample.docc/GettingStarted.md
+          # Getting Started
+
+          Verify that `xcrun docc convert` produces a valid `.doccarchive`.
+          EOF
+
+          xcrun docc convert /tmp/qa45/Sample.docc \
+            --fallback-display-name SampleKit \
+            --fallback-bundle-identifier com.xenoci.qa45.samplekit \
+            --fallback-bundle-version 1.0.0 \
+            --output-path /tmp/qa45/docc-out/SampleKit.doccarchive
+          test -f /tmp/qa45/docc-out/SampleKit.doccarchive/metadata.json
+          echo "DOCC_ARCHIVE_OK=YES"
+
+      - name: Verify booted iOS simulator features (appearance, GPS, Unicode pasteboard, defaults)
+        run: |
+          set -euo pipefail
+          UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for rt, devs in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')"
+          echo "SIM_UDID=$UDID"
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((T1 - T0))"
+
+          xcrun simctl ui "$UDID" appearance dark
+          APPEARANCE="$(xcrun simctl ui "$UDID" appearance)"
+          echo "SIM_APPEARANCE=$APPEARANCE"
+          test "$APPEARANCE" = "dark"
+
+          xcrun simctl location "$UDID" set 37.3827,126.6563
+          echo "SIM_LOCATION_OK=YES"
+
+          printf 'XenoBox 한글 클립보드 테스트 45' | xcrun simctl pbcopy "$UDID"
+          PB_OUT="$(xcrun simctl pbpaste "$UDID")"
+          echo "SIM_PBPASTE=$PB_OUT"
+          test "$PB_OUT" = "XenoBox 한글 클립보드 테스트 45"
+
+          xcrun simctl spawn "$UDID" defaults write com.xenoci.qa45 probeKey -string "ok-45"
+          DEF_OUT="$(xcrun simctl spawn "$UDID" defaults read com.xenoci.qa45 probeKey)"
+          echo "SIM_DEFAULTS=$DEF_OUT"
+          test "$DEF_OUT" = "ok-45"
+
+          xcrun simctl shutdown "$UDID" || true
+          echo "SIM_FEATURES_OK=YES"
