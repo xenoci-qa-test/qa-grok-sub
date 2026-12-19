@@ -1,0 +1,75 @@
+name: grok-heavy-210-ios-sim-ko-unit-and-macos-univ-dmg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-ko-locale-unit-and-cov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot iPhone 17 and run ko-KR unit tests with coverage
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_UDID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17") | .udid] | if index("C2224F16-C641-430A-9B04-01C206C62A10") then "C2224F16-C641-430A-9B04-01C206C62A10" else .[0] end')
+          test -n "${SIM_UDID}"
+          T0=$(date +%s)
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          T1=$(date +%s)
+          SIM_BOOT_SEC=$((T1 - T0))
+          rm -rf /tmp/h210_art /tmp/h210_dd
+          mkdir -p /tmp/h210_art
+          T2=$(date +%s)
+          xcodebuild test -project TODOListMVVM.xcodeproj -scheme TODOListMVVM -destination "id=${SIM_UDID}" -derivedDataPath /tmp/h210_dd -testLanguage ko -testRegion KR -enableCodeCoverage YES -only-testing:TODOListMVVMTests -parallel-testing-enabled NO -resultBundlePath /tmp/h210_art/h210_ko.xcresult CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          IOS_TEST_SEC=$((T3 - T2))
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h210_art/h210_ko.xcresult)
+          IOS_PASSED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.passedTests // 0')
+          IOS_FAILED=$(printf '%s' "${SUMMARY_JSON}" | jq -r '.failedTests // 0')
+          IOS_LINE_COV_PCT=$(xcrun xccov view --report --json /tmp/h210_art/h210_ko.xcresult | jq -r '(.lineCoverage * 10000 | round) / 100')
+          printf '%s\n' "SIM_UDID=${SIM_UDID}" "SIM_BOOT_SEC=${SIM_BOOT_SEC}" "IOS_TEST_SEC=${IOS_TEST_SEC}" "IOS_PASSED=${IOS_PASSED}" "IOS_FAILED=${IOS_FAILED}" "IOS_LINE_COV_PCT=${IOS_LINE_COV_PCT}" "HEAVY_210_IOS_OK=YES"
+          test "${IOS_PASSED}" -ge 1
+          test "${IOS_FAILED}" -eq 0
+      - name: Upload ko-KR xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h210-ios-ko-xcresult
+          path: /tmp/h210_art/h210_ko.xcresult
+          retention-days: 1
+
+  macos-universal-dmg-and-checksum:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal MacSample and verify DMG checksum
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h210_mac /tmp/h210_mnt /tmp/h210_dd
+          mkdir -p /tmp/h210_mac/stage /tmp/h210_mnt
+          T0=$(date +%s)
+          xcodebuild build -project qa-macapp/MacSample.xcodeproj -scheme MacSample -configuration Release -derivedDataPath /tmp/h210_dd ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          MAC_UNIV_SEC=$((T1 - T0))
+          APP_SRC="/tmp/h210_dd/Build/Products/Release/MacSample.app"
+          MAC_ARCHS=$(lipo -archs "${APP_SRC}/Contents/MacOS/MacSample")
+          printf '%s\n' "${MAC_ARCHS}" | grep -q "arm64"
+          printf '%s\n' "${MAC_ARCHS}" | grep -q "x86_64"
+          cp -R "${APP_SRC}" /tmp/h210_mac/stage/
+          hdiutil create -volname MacSample -srcfolder /tmp/h210_mac/stage -ov -format UDZO /tmp/h210_mac/MacSample.dmg
+          DMG_BYTES=$(stat -f%z /tmp/h210_mac/MacSample.dmg)
+          ORIG_SHA=$(shasum -a 256 "${APP_SRC}/Contents/MacOS/MacSample" | awk '{print $1}')
+          hdiutil attach /tmp/h210_mac/MacSample.dmg -nobrowse -readonly -mountpoint /tmp/h210_mnt
+          MNT_SHA=$(shasum -a 256 /tmp/h210_mnt/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          hdiutil detach /tmp/h210_mnt
+          test "${ORIG_SHA}" = "${MNT_SHA}"
+          printf '%s\n' "MAC_UNIV_SEC=${MAC_UNIV_SEC}" "MAC_ARCHS=${MAC_ARCHS}" "DMG_BYTES=${DMG_BYTES}" "ORIG_SHA=${ORIG_SHA}" "MNT_SHA=${MNT_SHA}" "HEAVY_210_MAC_OK=YES"
+      - name: Upload universal DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: h210-macos-univ-dmg
+          path: /tmp/h210_mac/MacSample.dmg
+          retention-days: 1
