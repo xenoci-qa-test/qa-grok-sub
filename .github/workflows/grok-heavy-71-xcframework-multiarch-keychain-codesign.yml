@@ -1,0 +1,110 @@
+name: grok-heavy-71-xcframework-multiarch-keychain-codesign
+
+on:
+  workflow_dispatch:
+
+jobs:
+  xcframework-and-keychain-codesign:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-arch iOS XCFramework with lipo and xcodebuild
+        run: |
+          set -euo pipefail
+          WORK="$PWD/xcfw-work"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/src" "$WORK/dev/QASDK.framework" "$WORK/sim/QASDK.framework"
+          printf 'public struct QASDK { public static func add(_ a: Int, _ b: Int) -> Int { a + b } }\n' > "$WORK/src/QASDK.swift"
+
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          swiftc -emit-library -parse-as-library -module-name QASDK \
+            -target arm64-apple-ios17.0 -sdk "$IOS_SDK" \
+            -Xlinker -install_name -Xlinker "@rpath/QASDK.framework/QASDK" \
+            "$WORK/src/QASDK.swift" -o "$WORK/dev/QASDK.framework/QASDK"
+
+          swiftc -emit-library -parse-as-library -module-name QASDK \
+            -target arm64-apple-ios17.0-simulator -sdk "$SIM_SDK" \
+            -Xlinker -install_name -Xlinker "@rpath/QASDK.framework/QASDK" \
+            "$WORK/src/QASDK.swift" -o "$WORK/sim_arm64"
+
+          swiftc -emit-library -parse-as-library -module-name QASDK \
+            -target x86_64-apple-ios17.0-simulator -sdk "$SIM_SDK" \
+            -Xlinker -install_name -Xlinker "@rpath/QASDK.framework/QASDK" \
+            "$WORK/src/QASDK.swift" -o "$WORK/sim_x86_64"
+
+          lipo -create "$WORK/sim_arm64" "$WORK/sim_x86_64" -output "$WORK/sim/QASDK.framework/QASDK"
+
+          PLIST='<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.xenoci.qa.QASDK</string><key>CFBundleName</key><string>QASDK</string><key>CFBundleExecutable</key><string>QASDK</string><key>CFBundlePackageType</key><string>FMWK</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string></dict></plist>'
+          printf '%s\n' "$PLIST" > "$WORK/dev/QASDK.framework/Info.plist"
+          printf '%s\n' "$PLIST" > "$WORK/sim/QASDK.framework/Info.plist"
+
+          xcodebuild -create-xcframework \
+            -framework "$WORK/dev/QASDK.framework" \
+            -framework "$WORK/sim/QASDK.framework" \
+            -output "$WORK/QASDK.xcframework"
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+
+          plutil -lint "$WORK/QASDK.xcframework/Info.plist"
+          echo "XCFW_DEV_ARCH=$(lipo -info "$WORK/QASDK.xcframework/ios-arm64/QASDK.framework/QASDK")"
+          echo "XCFW_SIM_ARCH=$(lipo -info "$WORK/QASDK.xcframework/ios-arm64_x86_64-simulator/QASDK.framework/QASDK")"
+          echo "XCFW_BUILD_MS=$((T1 - T0))"
+          echo "XCFW_OK=YES"
+          rm -rf "$WORK"
+
+      - name: Verify headless temporary Keychain and non-interactive codesign
+        run: |
+          set -euo pipefail
+          TMPK="/tmp/qa-kc-test"
+          KC="$TMPK/qa-ci-temp.keychain-db"
+          KCPASS="qa-ephemeral-kc-pass"
+          rm -rf "$TMPK"
+          mkdir -p "$TMPK"
+
+          cat > "$TMPK/ext.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_ext
+          prompt = no
+          [dn]
+          CN = QA Ephemeral Signer
+          [v3_ext]
+          keyUsage = digitalSignature
+          extendedKeyUsage = codeSigning
+          EOF
+
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$TMPK/key.pem" -out "$TMPK/cert.pem" \
+            -days 1 -config "$TMPK/ext.cnf" 2>/dev/null
+          /usr/bin/openssl pkcs12 -export \
+            -out "$TMPK/id.p12" -inkey "$TMPK/key.pem" -in "$TMPK/cert.pem" \
+            -passout "pass:$KCPASS"
+
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 300 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$TMPK/id.p12" -k "$KC" -P "$KCPASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" login.keychain-db
+
+          IDENT_COUNT=$(security find-identity -v -p codesigning "$KC" | grep -c "QA Ephemeral Signer" || true)
+          echo "KEYCHAIN_IDENT_COUNT=$IDENT_COUNT"
+
+          printf 'int main(){return 0;}\n' > "$TMPK/dummy.c"
+          clang "$TMPK/dummy.c" -o "$TMPK/dummy_bin"
+
+          T0=$(python3 -c "import time; print(int(time.time()*1000))")
+          codesign --force --sign "QA Ephemeral Signer" --keychain "$KC" "$TMPK/dummy_bin"
+          T1=$(python3 -c "import time; print(int(time.time()*1000))")
+          codesign -dvv "$TMPK/dummy_bin" 2>&1 | grep -E "Authority|Identifier|Format" || true
+          echo "KEYCHAIN_CODESIGN_MS=$((T1 - T0))"
+          echo "KEYCHAIN_CODESIGN_OK=YES"
+
+          security delete-keychain "$KC" || true
+          security list-keychains -d user -s login.keychain-db || true
+          rm -rf "$TMPK"
