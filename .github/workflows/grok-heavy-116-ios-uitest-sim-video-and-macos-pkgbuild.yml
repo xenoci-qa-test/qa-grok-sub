@@ -1,0 +1,115 @@
+name: grok-heavy-116-ios-uitest-sim-video-and-macos-pkgbuild
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-uitest-video-and-logs:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run iOS UI tests with simulator video recording and log capture
+        run: |
+          set -eu
+          RUNTIME=$(xcrun simctl list runtimes -j | jq -r '.runtimes[] | select(.isAvailable == true and (.identifier | contains("iOS"))) | .identifier' | sort | tail -n 1)
+          DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-18-Pro")) | .identifier' | head -n 1)
+          if [ -z "$DEVTYPE" ]; then
+            DEVTYPE=$(xcrun simctl list devicetypes -j | jq -r '.devicetypes[] | select(.identifier | contains("iPhone-17-Pro")) | .identifier' | head -n 1)
+          fi
+          UDID=$(xcrun simctl create "QA116-UI" "$DEVTYPE" "$RUNTIME")
+          REC_PID=""
+          cleanup() {
+            if [ -n "$REC_PID" ] && kill -0 "$REC_PID" 2>/dev/null; then
+              kill -INT "$REC_PID" 2>/dev/null || true
+              wait "$REC_PID" 2>/dev/null || true
+            fi
+            xcrun simctl shutdown "$UDID" 2>/dev/null || true
+            xcrun simctl delete "$UDID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          S_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          E_BOOT=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((E_BOOT - S_BOOT))"
+
+          rm -rf /tmp/qa116-out
+          mkdir -p /tmp/qa116-out
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force /tmp/qa116-out/uitest.mp4 &
+          REC_PID=$!
+          sleep 2
+
+          S_UI=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMUITests \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO
+          E_UI=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "IOS_UITEST_MS=$((E_UI - S_UI))"
+
+          kill -INT "$REC_PID" 2>/dev/null || true
+          wait "$REC_PID" 2>/dev/null || true
+          REC_PID=""
+
+          xcrun simctl spawn "$UDID" log show --last 2m --style compact > /tmp/qa116-out/sim.log || true
+          test -s /tmp/qa116-out/uitest.mp4
+          echo "VIDEO_BYTES=$(wc -c < /tmp/qa116-out/uitest.mp4 | tr -d ' ')"
+          echo "SIMLOG_LINES=$(wc -l < /tmp/qa116-out/sim.log | tr -d ' ')"
+          file /tmp/qa116-out/uitest.mp4
+          echo "HEAVY_116_UITEST_VIDEO_OK=YES"
+
+      - name: Upload UI test video and simulator log
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-116-uitest-video
+          path: /tmp/qa116-out
+          retention-days: 1
+
+  macos-pkgbuild-and-notarytool-audit:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MacSample Release and package macOS pkg installer
+        run: |
+          set -eu
+          rm -rf /tmp/qa116-mac /tmp/qa116-pkg-expand
+          mkdir -p /tmp/qa116-mac/root/Applications /tmp/qa116-mac/out
+
+          S1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild build \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -derivedDataPath /tmp/qa116-mac/dd \
+            CODE_SIGNING_ALLOWED=NO
+          ditto /tmp/qa116-mac/dd/Build/Products/Release/MacSample.app /tmp/qa116-mac/root/Applications/MacSample.app
+
+          pkgbuild \
+            --root /tmp/qa116-mac/root \
+            --identifier dev.example.MacSample.pkg \
+            --version 1.0.0 \
+            --install-location / \
+            /tmp/qa116-mac/out/MacSample-component.pkg
+
+          productbuild \
+            --package /tmp/qa116-mac/out/MacSample-component.pkg \
+            /tmp/qa116-mac/out/MacSample-1.0.0.pkg
+          E1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "MAC_PKG_BUILD_MS=$((E1 - S1))"
+
+          pkgutil --expand /tmp/qa116-mac/out/MacSample-1.0.0.pkg /tmp/qa116-pkg-expand
+          test -f /tmp/qa116-pkg-expand/Distribution
+          echo "PKG_BYTES=$(wc -c < /tmp/qa116-mac/out/MacSample-1.0.0.pkg | tr -d ' ')"
+          echo "NOTARYTOOL_VER=$(xcrun notarytool --version 2>&1 | head -n 1)"
+          echo "STAPLER_VER=$(xcrun stapler --version 2>&1 | head -n 1 || true)"
+          echo "HEAVY_116_PKG_OK=YES"
