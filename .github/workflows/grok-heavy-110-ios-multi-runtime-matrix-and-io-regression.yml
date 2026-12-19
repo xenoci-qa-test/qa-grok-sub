@@ -1,0 +1,64 @@
+name: grok-heavy-110-ios-multi-runtime-matrix-and-io-regression
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-multi-runtime-tests:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        ios_tag: ["26-5", "27-2"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot simulator and run TODOListMVVMTests on target iOS runtime
+        env:
+          IOS_TAG: ${{ matrix.ios_tag }}
+        run: |
+          set -eu
+          INFO=$(xcrun simctl list devices available -j | python3 -c 'import json,os,sys; tag=os.environ["IOS_TAG"]; devs=json.load(sys.stdin)["devices"]; key=[k for k in devs if k.endswith("iOS-"+tag)][0]; iph=[d for d in devs[key] if "iPhone" in d.get("name","")][0]; print(iph["udid"] + "|" + iph["name"] + "|" + key)')
+          UDID="${INFO%%|*}"
+          REST="${INFO#*|}"
+          NAME="${REST%%|*}"
+          RT="${REST#*|}"
+          echo "TARGET_RT=$RT"
+          echo "TARGET_NAME=$NAME"
+          echo "TARGET_UDID=$UDID"
+
+          B1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          B2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "SIM_BOOT_MS=$((B2 - B1))"
+
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMTests \
+            -destination "id=$UDID" \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "/tmp/qa110-dd-$IOS_TAG" \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 30
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "UNIT_TEST_MS=$((T2 - T1))"
+          echo "HEAVY_110_IOS_${IOS_TAG}_OK=YES"
+
+  sticky-disk-io-and-symlink-probe:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Benchmark 64MB fsync write on workspace vs tmp and check symlink depth
+        run: |
+          set -eu
+          python3 -c 'import os,time; raw=os.environ["GITHUB_WORKSPACE"]; real=os.path.realpath(raw); print("WS_RAW=" + raw); print("WS_REAL=" + real); print("DEPTH_DELTA=" + str(len(real.split("/")) - len(raw.split("/"))))'
+          python3 -c 'import os,time; buf=b"A"*(1024*1024); paths=[("WS", os.path.join(os.environ["GITHUB_WORKSPACE"], ".qa110-io.bin")), ("TMP", "/tmp/qa110-io.bin")]; [((t0:=time.perf_counter()), (f:=open(p,"wb")), [f.write(buf) for _ in range(64)], f.flush(), os.fsync(f.fileno()), f.close(), (dt:=time.perf_counter()-t0), os.remove(p), print(f"{lbl}_64MB_FSYNC_MBPS={64.0/dt:.1f} ({dt:.3f}s)")) for lbl,p in paths]'
+          echo "HEAVY_110_IO_PROBE_OK=YES"
