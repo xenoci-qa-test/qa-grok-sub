@@ -1,0 +1,164 @@
+name: grok-heavy-15-ios-toolchain
+
+on:
+  workflow_dispatch:
+
+jobs:
+  toolchain-e2e:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check iOS/macOS ecosystem tools
+        run: |
+          for tool in xcodegen pod fastlane xcbeautify swiftlint swiftformat tuist carthage mint; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              VER=$("$tool" --version 2>&1 | head -n 1 || true)
+              echo "TOOL_OK $tool=$VER"
+            else
+              echo "TOOL_MISSING $tool"
+            fi
+          done
+
+      - name: XcodeGen generate + xcodebuild test + xcbeautify
+        run: |
+          set -euo pipefail
+          rm -rf qa-xcodegen
+          mkdir -p qa-xcodegen/Sources qa-xcodegen/Tests
+
+          cat << 'EOF' > qa-xcodegen/Sources/Calc.swift
+          public struct Calc {
+              public static func add(_ a: Int, _ b: Int) -> Int { a + b }
+          }
+          EOF
+
+          cat << 'EOF' > qa-xcodegen/Tests/CalcTests.swift
+          import XCTest
+          @testable import GenDemo
+
+          final class CalcTests: XCTestCase {
+              func testAdd() {
+                  XCTAssertEqual(Calc.add(2, 3), 5)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > qa-xcodegen/project.yml
+          name: GenDemo
+          options:
+            bundleIdPrefix: com.xenoci.qa
+          targets:
+            GenDemo:
+              type: framework
+              platform: macOS
+              deploymentTarget: "13.0"
+              sources: [Sources]
+            GenDemoTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: "13.0"
+              sources: [Tests]
+              dependencies:
+                - target: GenDemo
+          EOF
+
+          cd qa-xcodegen
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodegen generate
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "XCODEGEN_MS=$((T1 - T0))"
+
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS' test | xcbeautify
+          else
+            xcodebuild -project GenDemo.xcodeproj -scheme GenDemo -destination 'platform=macOS' test
+          fi
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "XCODEGEN_TEST_MS=$((T3 - T2))"
+
+      - name: CocoaPods CDN install + xcworkspace build
+        run: |
+          set -euo pipefail
+          rm -rf qa-pods
+          mkdir -p qa-pods/Sources
+
+          cat << 'EOF' > qa-pods/Sources/PodUser.swift
+          import SwiftyJSON
+
+          public struct PodUser {
+              public static func parseName(_ raw: String) -> String {
+                  let json = JSON(parseJSON: raw)
+                  return json["name"].stringValue
+              }
+          }
+          EOF
+
+          cat << 'EOF' > qa-pods/project.yml
+          name: PodDemo
+          options:
+            bundleIdPrefix: com.xenoci.qa
+          targets:
+            PodDemo:
+              type: framework
+              platform: macOS
+              deploymentTarget: "13.0"
+              sources: [Sources]
+          EOF
+
+          cat << 'EOF' > qa-pods/Podfile
+          platform :osx, '13.0'
+          use_frameworks!
+
+          target 'PodDemo' do
+            pod 'SwiftyJSON', '~> 5.0'
+          end
+          EOF
+
+          cd qa-pods
+          xcodegen generate
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          pod install --verbose | tail -n 30
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "POD_INSTALL_MS=$((T1 - T0))"
+
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild -workspace PodDemo.xcworkspace -scheme PodDemo -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "POD_BUILD_MS=$((T3 - T2))"
+
+      - name: Fastlane lane execution
+        env:
+          FASTLANE_SKIP_UPDATE_CHECK: "1"
+          FASTLANE_HIDE_CHANGELOG: "1"
+          FASTLANE_DISABLE_COLORS: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p qa-xcodegen/fastlane
+          cat << 'EOF' > qa-xcodegen/fastlane/Fastfile
+          default_platform(:mac)
+
+          platform :mac do
+            lane :ci_check do
+              sh("xcodebuild -version")
+              xcodebuild(
+                project: "GenDemo.xcodeproj",
+                scheme: "GenDemo",
+                destination: "platform=macOS",
+                build: true
+              )
+            end
+          end
+          EOF
+
+          cd qa-xcodegen
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          fastlane mac ci_check
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "FASTLANE_MS=$((T1 - T0))"
+
+      - name: Cleanup temp projects
+        if: always()
+        run: |
+          rm -rf qa-xcodegen qa-pods
