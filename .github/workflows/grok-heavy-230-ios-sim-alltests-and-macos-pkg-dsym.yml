@@ -1,0 +1,136 @@
+name: grok-heavy-230-ios-sim-alltests-and-macos-pkg-dsym
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-sim-alltests-and-cov:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preboot iOS simulator and run all unit and UI tests with coverage
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.udid == "C2224F16-B79C-4E12-8B11-7E7F26F4147E") | .udid' | awk 'NR==1{print}')
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.name | test("^iPhone 17$")) | .udid' | awk 'NR==1{print}')
+          fi
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | jq -r '.devices[] | .[] | select(.name | test("^iPhone")) | .udid' | awk 'NR==1{print}')
+          fi
+          printf '%s\n' "SIM_UDID=$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1=$(date +%s)
+          printf '%s\n' "SIM_BOOT_SEC=$((T1 - T0))"
+
+          mkdir -p /tmp/h230-ios
+          T2=$(date +%s)
+          xcodebuild build-for-testing \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h230-ios/DerivedData \
+            -enableCodeCoverage YES \
+            CODE_SIGNING_ALLOWED=NO
+          T3=$(date +%s)
+          printf '%s\n' "IOS_BFT_SEC=$((T3 - T2))"
+
+          T4=$(date +%s)
+          xcodebuild test-without-building \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/h230-ios/DerivedData \
+            -resultBundlePath /tmp/h230-ios/alltests.xcresult \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            CODE_SIGNING_ALLOWED=NO
+          T5=$(date +%s)
+          printf '%s\n' "IOS_ALL_SEC=$((T5 - T4))"
+
+          SUMMARY_JSON=$(xcrun xcresulttool get test-results summary --path /tmp/h230-ios/alltests.xcresult)
+          IOS_PASSED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.passedTests')
+          IOS_FAILED=$(printf '%s\n' "$SUMMARY_JSON" | jq -r '.failedTests')
+          printf '%s\n' "IOS_PASSED=$IOS_PASSED"
+          printf '%s\n' "IOS_FAILED=$IOS_FAILED"
+          test "$IOS_PASSED" -ge 4
+          test "$IOS_FAILED" -eq 0
+
+          COV_JSON=$(xcrun xccov view --report --json /tmp/h230-ios/alltests.xcresult)
+          IOS_LINE_COV_PCT=$(printf '%s\n' "$COV_JSON" | jq -r '(.lineCoverage * 10000 | round) / 100')
+          printf '%s\n' "IOS_LINE_COV_PCT=$IOS_LINE_COV_PCT"
+
+          ditto -c -k --sequesterRsrc --keepParent /tmp/h230-ios/alltests.xcresult /tmp/h230-ios/alltests.xcresult.zip
+          printf '%s\n' "HEAVY_230_IOS_OK=YES"
+
+      - name: Upload iOS alltests xcresult
+        uses: actions/upload-artifact@v4
+        with:
+          name: h230-ios-alltests-xcresult
+          path: /tmp/h230-ios/alltests.xcresult.zip
+          retention-days: 1
+
+  macos-archive-dsym-and-pkg:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive macOS app verify dSYM UUID and pkg roundtrip
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/h230-mac/root /tmp/h230-mac/expanded
+          T0=$(date +%s)
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath /tmp/h230-mac/MacSample.xcarchive \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGNING_ALLOWED=NO
+          T1=$(date +%s)
+          printf '%s\n' "MAC_ARCHIVE_SEC=$((T1 - T0))"
+
+          APP_PATH="/tmp/h230-mac/MacSample.xcarchive/Products/Applications/MacSample.app"
+          BIN_PATH="$APP_PATH/Contents/MacOS/MacSample"
+          DSYM_PATH="/tmp/h230-mac/MacSample.xcarchive/dSYMs/MacSample.app.dSYM"
+          BIN_UUID=$(dwarfdump --uuid "$BIN_PATH" | awk 'NR==1{print $2}')
+          DSYM_UUID=$(dwarfdump --uuid "$DSYM_PATH" | awk 'NR==1{print $2}')
+          printf '%s\n' "BIN_UUID=$BIN_UUID"
+          printf '%s\n' "DSYM_UUID=$DSYM_UUID"
+          test -n "$BIN_UUID"
+          test "$BIN_UUID" = "$DSYM_UUID"
+          printf '%s\n' "UUID_MATCH=YES"
+
+          cp -R "$APP_PATH" /tmp/h230-mac/root/
+          pkgbuild \
+            --root /tmp/h230-mac/root \
+            --identifier dev.example.MacSample \
+            --version 1.0 \
+            --install-location /Applications \
+            /tmp/h230-mac/MacSample.pkg
+          PKG_BYTES=$(stat -f%z /tmp/h230-mac/MacSample.pkg)
+          printf '%s\n' "PKG_BYTES=$PKG_BYTES"
+          test "$PKG_BYTES" -gt 1000
+
+          pkgutil --expand-full /tmp/h230-mac/MacSample.pkg /tmp/h230-mac/expanded
+          ORIG_SHA=$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')
+          EXP_SHA=$(shasum -a 256 /tmp/h230-mac/expanded/Payload/MacSample.app/Contents/MacOS/MacSample | awk '{print $1}')
+          printf '%s\n' "ORIG_SHA=$ORIG_SHA"
+          printf '%s\n' "EXP_SHA=$EXP_SHA"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf '%s\n' "HEAVY_230_MAC_OK=YES"
+
+      - name: Upload macOS pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h230-macos-pkg
+          path: /tmp/h230-mac/MacSample.pkg
+          retention-days: 1
