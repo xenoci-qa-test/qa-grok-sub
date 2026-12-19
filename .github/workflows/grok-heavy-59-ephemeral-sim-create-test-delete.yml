@@ -15,14 +15,15 @@ jobs:
           set -euo pipefail
           cat <<'PYEOF' > /tmp/qa59-pick.py
           import json, subprocess, sys
-          rt_json = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "available", "-j"]))
-          ios_rts = [r for r in rt_json.get("runtimes", []) if r.get("isAvailable") and "iOS" in r.get("name", "")]
-          ios_rts.sort(key=lambda r: r.get("version", ""), reverse=True)
-          dt_json = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"]))
-          iphones = [d for d in dt_json.get("devicetypes", []) if "iPhone" in d.get("name", "")]
-          if not ios_rts or not iphones:
-              sys.exit(1)
-          print(ios_rts[0]["identifier"], iphones[-1]["identifier"], len(ios_rts))
+          devs_json = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          ios_rts = [rt for rt in devs_json.get("devices", {}) if "iOS" in rt]
+          ios_rts.sort(reverse=True)
+          for rt in ios_rts:
+              for d in devs_json["devices"][rt]:
+                  if "iPhone" in d.get("name", "") and d.get("isAvailable") and d.get("deviceTypeIdentifier"):
+                      print(rt, d["deviceTypeIdentifier"], len(ios_rts))
+                      sys.exit(0)
+          sys.exit(1)
           PYEOF
 
           read -r RUNTIME_ID DEVTYPE_ID IOS_RT_COUNT < <(python3 /tmp/qa59-pick.py)
