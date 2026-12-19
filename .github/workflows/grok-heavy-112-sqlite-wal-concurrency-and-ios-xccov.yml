@@ -1,0 +1,97 @@
+name: grok-heavy-112-sqlite-wal-concurrency-and-ios-xccov
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sqlite-wal-4proc-ws-vs-tmp:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Benchmark 4-process SQLite WAL concurrent writes on workspace vs tmp
+        run: |
+          set -eu
+          WS_DIR="$GITHUB_WORKSPACE/.qa112-wal"
+          TMP_DIR="/tmp/qa112-wal"
+          rm -rf "$WS_DIR" "$TMP_DIR"
+          mkdir -p "$WS_DIR" "$TMP_DIR"
+
+          printf '%s\n' \
+            'import multiprocessing, os, sqlite3, sys, time' \
+            'def worker(db, wid):' \
+            '    c = sqlite3.connect(db, timeout=30)' \
+            '    for i in range(250):' \
+            '        c.execute("INSERT INTO t VALUES(?,?)", (wid, i))' \
+            '    c.commit()' \
+            '    c.close()' \
+            'if __name__ == "__main__":' \
+            '    d, lbl = sys.argv[1], sys.argv[2]' \
+            '    db = os.path.join(d, "wal.db")' \
+            '    con = sqlite3.connect(db, timeout=30)' \
+            '    mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]' \
+            '    con.execute("CREATE TABLE t(w INT, i INT)")' \
+            '    con.commit()' \
+            '    con.close()' \
+            '    t0 = time.perf_counter()' \
+            '    ps = [multiprocessing.Process(target=worker, args=(db, w)) for w in range(4)]' \
+            '    for p in ps: p.start()' \
+            '    for p in ps: p.join()' \
+            '    assert all(p.exitcode == 0 for p in ps)' \
+            '    dt = time.perf_counter() - t0' \
+            '    con = sqlite3.connect(db)' \
+            '    cnt = con.execute("SELECT COUNT(*) FROM t").fetchone()[0]' \
+            '    con.close()' \
+            '    assert cnt == 1000' \
+            '    print(f"{lbl}_SQLITE_WAL_OK=YES mode={mode} rows={cnt} sec={dt:.3f}")' \
+            > /tmp/qa112_wal.py
+
+          python3 /tmp/qa112_wal.py "$WS_DIR" WS
+          python3 /tmp/qa112_wal.py "$TMP_DIR" TMP
+          rm -rf "$WS_DIR" "$TMP_DIR" /tmp/qa112_wal.py
+          echo "HEAVY_112_WAL_OK=YES"
+
+  ios-xccov-coverage:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run iOS unit tests with code coverage and parse xccov JSON
+        run: |
+          set -eu
+          rm -rf /tmp/qa112
+          mkdir -p /tmp/qa112
+          INFO=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devs=json.load(sys.stdin)["devices"]; rts=sorted([k for k in devs if "iOS" in k and devs[k]]); rt=rts[-1]; iph=[d for d in devs[rt] if "iPhone" in d.get("name","")][0]; print(iph["udid"] + "|" + iph["name"] + "|" + rt)')
+          UDID="${INFO%%|*}"
+          REST="${INFO#*|}"
+          NAME="${REST%%|*}"
+          RT="${REST#*|}"
+          echo "COV_RT=$RT"
+          echo "COV_NAME=$NAME"
+
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -only-testing:TODOListMVVMTests \
+            -destination "id=$UDID" \
+            -parallel-testing-enabled NO \
+            -enableCodeCoverage YES \
+            -resultBundlePath /tmp/qa112/test.xcresult \
+            -derivedDataPath /tmp/qa112/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            | tail -n 30
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "COV_TEST_MS=$((T2 - T1))"
+
+          xcrun xccov view --report --json /tmp/qa112/test.xcresult > /tmp/qa112/cov.json
+          echo "XCCOV_JSON_BYTES=$(stat -f%z /tmp/qa112/cov.json)"
+          python3 -c 'import json; d=json.load(open("/tmp/qa112/cov.json")); print(f"XCCOV_LINE_COV={d.get(\"lineCoverage\",0)*100:.2f}% TARGETS={len(d.get(\"targets\",[]))}")'
+          echo "HEAVY_112_XCCOV_OK=YES"
