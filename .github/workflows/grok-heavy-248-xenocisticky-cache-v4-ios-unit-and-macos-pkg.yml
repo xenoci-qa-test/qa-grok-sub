@@ -1,0 +1,157 @@
+name: grok-heavy-248-xenocisticky-cache-v4-ios-unit-and-macos-pkg
+
+on:
+  workflow_dispatch:
+
+jobs:
+  cache-v4-and-sticky-recheck:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout without clean
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Restore cache v4 on xenocisticky workspace
+        id: cache-v4
+        uses: actions/cache@v4
+        with:
+          path: .h248-cache
+          key: h248-cache-${{ github.run_id }}
+
+      - name: Write cache payload and record workspace paths
+        run: |
+          set -euo pipefail
+          printf 'WS_PWD=%s\n' "$PWD"
+          printf 'WS_REAL=%s\n' "$(pwd -P)"
+          if [ -d /Volumes/xenocisticky ]; then
+            printf 'XENOCISTICKY_MOUNT=YES\n'
+          else
+            printf 'XENOCISTICKY_MOUNT=NO\n'
+          fi
+          mkdir -p .h248-cache
+          printf 'h248-run-%s\n' "${GITHUB_RUN_ID}" > .h248-cache/marker.txt
+          printf 'CACHE_HIT=%s\n' "${{ steps.cache-v4.outputs.cache-hit }}"
+          printf 'CACHE_PAYLOAD_READY=YES\n'
+
+  ios-unit-cov-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 and run unit tests with coverage
+        run: |
+          set -euo pipefail
+          printf 'IOS_WS_REAL=%s\n' "$(pwd -P)"
+          SIM_JSON="/tmp/h248-sims.json"
+          xcrun simctl list devices available -j > "$SIM_JSON"
+          UDID="$(jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17")][0].udid // empty' "$SIM_JSON")"
+          if [ -z "$UDID" ]; then
+            UDID="$(jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | startswith("iPhone")))][0].udid // empty' "$SIM_JSON")"
+          fi
+          SIM_NAME="$(jq -r --arg u "$UDID" '[.devices[] | .[] | select(.udid == $u)][0].name // "unknown"' "$SIM_JSON")"
+          printf 'SIM_UDID=%s\n' "$UDID"
+          printf 'SIM_NAME=%s\n' "$SIM_NAME"
+          test -n "$UDID"
+
+          T0="$(date +%s)"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1="$(date +%s)"
+          printf 'SIM_BOOT_SEC=%s\n' "$((T1 - T0))"
+
+          RES_PATH="/tmp/h248-ios.xcresult"
+          rm -rf "$RES_PATH"
+          T2="$(date +%s)"
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -only-testing:TODOListMVVMTests \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RES_PATH" \
+            CODE_SIGNING_ALLOWED=NO
+          T3="$(date +%s)"
+          printf 'IOS_TEST_SEC=%s\n' "$((T3 - T2))"
+
+          SUM_JSON="/tmp/h248-summary.json"
+          COV_JSON="/tmp/h248-cov.json"
+          xcrun xcresulttool get test-results summary --path "$RES_PATH" > "$SUM_JSON"
+          xcrun xccov view --report --json "$RES_PATH" > "$COV_JSON"
+          IOS_PASSED="$(jq -r '.passedTests // 0' "$SUM_JSON")"
+          IOS_FAILED="$(jq -r '.failedTests // 0' "$SUM_JSON")"
+          IOS_LINE_COV="$(jq -r '((.lineCoverage // 0) * 10000 | round) / 100' "$COV_JSON")"
+          printf 'IOS_PASSED=%s\n' "$IOS_PASSED"
+          printf 'IOS_FAILED=%s\n' "$IOS_FAILED"
+          printf 'IOS_LINE_COV_PCT=%s\n' "$IOS_LINE_COV"
+          test "$IOS_PASSED" -ge 1
+          test "$IOS_FAILED" -eq 0
+          printf 'HEAVY_248_IOS_OK=YES\n'
+
+      - name: Upload iOS xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h248-ios-xcresult
+          path: /tmp/h248-ios.xcresult
+          retention-days: 1
+
+  macos-archive-pkg-and-expand:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample, build pkg, expand, and verify SHA256
+        run: |
+          set -euo pipefail
+          printf 'MAC_WS_REAL=%s\n' "$(pwd -P)"
+          ARCH_PATH="/tmp/h248-MacSample.xcarchive"
+          PKG_PATH="/tmp/h248-mac-art/MacSample.pkg"
+          EXP_DIR="/tmp/h248-pkg-expanded"
+          rm -rf "$ARCH_PATH" /tmp/h248-mac-art "$EXP_DIR"
+          mkdir -p /tmp/h248-mac-art
+
+          T0="$(date +%s)"
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCH_PATH" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+          T1="$(date +%s)"
+          printf 'MAC_ARCHIVE_SEC=%s\n' "$((T1 - T0))"
+
+          APP_DIR="$ARCH_PATH/Products/Applications/MacSample.app"
+          APP_BIN="$APP_DIR/Contents/MacOS/MacSample"
+          DSYM_BIN="$ARCH_PATH/dSYMs/MacSample.app.dSYM"
+          APP_UUID="$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}' | sort | tr '\n' ',' | sed 's/,$//')"
+          DSYM_UUID="$(dwarfdump --uuid "$DSYM_BIN" | awk '{print $2}' | sort | tr '\n' ',' | sed 's/,$//')"
+          test -n "$APP_UUID"
+          test "$APP_UUID" = "$DSYM_UUID"
+          printf 'UUID_MATCH=YES\n'
+
+          pkgbuild --component "$APP_DIR" --install-location /Applications --identifier dev.example.MacSample.pkg --version 1.0 "$PKG_PATH"
+          PKG_BYTES="$(stat -f%z "$PKG_PATH")"
+          printf 'PKG_BYTES=%s\n' "$PKG_BYTES"
+
+          pkgutil --expand-full "$PKG_PATH" "$EXP_DIR"
+          ORIG_SHA="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+          EXP_SHA="$(shasum -a 256 "$EXP_DIR/Payload/MacSample.app/Contents/MacOS/MacSample" | awk '{print $1}')"
+          test "$ORIG_SHA" = "$EXP_SHA"
+          printf 'PKG_SHA_MATCH=YES\n'
+          printf 'HEAVY_248_MAC_OK=YES\n'
+
+      - name: Upload macOS pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h248-macos-pkg
+          path: /tmp/h248-mac-art/MacSample.pkg
+          retention-days: 1
