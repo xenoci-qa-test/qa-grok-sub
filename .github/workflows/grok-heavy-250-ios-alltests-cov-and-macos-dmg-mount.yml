@@ -1,0 +1,134 @@
+name: grok-heavy-250-ios-alltests-cov-and-macos-dmg-mount
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios-alltests-and-xcresult:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot iPhone 17 and run unit plus UI tests with coverage
+        run: |
+          set -euo pipefail
+          printf 'IOS_WS_REAL=%s\n' "$(pwd -P)"
+          SIM_JSON="/tmp/h250-sims.json"
+          xcrun simctl list devices available -j > "$SIM_JSON"
+          UDID="$(jq -r '[.devices[] | .[] | select(.isAvailable == true and .name == "iPhone 17")][0].udid // empty' "$SIM_JSON")"
+          if [ -z "$UDID" ]; then
+            UDID="$(jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | startswith("iPhone")))][0].udid // empty' "$SIM_JSON")"
+          fi
+          SIM_NAME="$(jq -r --arg u "$UDID" '[.devices[] | .[] | select(.udid == $u)][0].name // "unknown"' "$SIM_JSON")"
+          printf 'SIM_UDID=%s\n' "$UDID"
+          printf 'SIM_NAME=%s\n' "$SIM_NAME"
+          test -n "$UDID"
+
+          T0="$(date +%s)"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          T1="$(date +%s)"
+          printf 'SIM_BOOT_SEC=%s\n' "$((T1 - T0))"
+
+          RES_PATH="/tmp/h250-ios.xcresult"
+          rm -rf "$RES_PATH"
+          T2="$(date +%s)"
+          xcodebuild test \
+            -project TODOListMVVM.xcodeproj \
+            -scheme TODOListMVVM \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -enableCodeCoverage YES \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RES_PATH" \
+            CODE_SIGNING_ALLOWED=NO
+          T3="$(date +%s)"
+          printf 'IOS_ALL_SEC=%s\n' "$((T3 - T2))"
+
+          SUM_JSON="/tmp/h250-summary.json"
+          COV_JSON="/tmp/h250-cov.json"
+          xcrun xcresulttool get test-results summary --path "$RES_PATH" > "$SUM_JSON"
+          xcrun xccov view --report --json "$RES_PATH" > "$COV_JSON"
+          IOS_PASSED="$(jq -r '.passedTests // 0' "$SUM_JSON")"
+          IOS_FAILED="$(jq -r '.failedTests // 0' "$SUM_JSON")"
+          IOS_LINE_COV="$(jq -r '((.lineCoverage // 0) * 10000 | round) / 100' "$COV_JSON")"
+          printf 'IOS_PASSED=%s\n' "$IOS_PASSED"
+          printf 'IOS_FAILED=%s\n' "$IOS_FAILED"
+          printf 'IOS_LINE_COV_PCT=%s\n' "$IOS_LINE_COV"
+          test "$IOS_PASSED" -ge 3
+          test "$IOS_FAILED" -eq 0
+          printf 'HEAVY_250_IOS_OK=YES\n'
+
+      - name: Upload iOS alltests xcresult artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h250-ios-alltests-xcresult
+          path: /tmp/h250-ios.xcresult
+          retention-days: 1
+
+  macos-dmg-create-mount-and-verify:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Archive MacSample, create DMG, mount, and verify SHA256
+        run: |
+          set -euo pipefail
+          printf 'MAC_WS_REAL=%s\n' "$(pwd -P)"
+          ARCH_PATH="/tmp/h250-MacSample.xcarchive"
+          STAGE_DIR="/tmp/h250-dmg-stage"
+          DMG_PATH="/tmp/h250-mac-art/MacSample.dmg"
+          MNT_DIR="/tmp/h250-dmg-mnt"
+          rm -rf "$ARCH_PATH" "$STAGE_DIR" /tmp/h250-mac-art "$MNT_DIR"
+          mkdir -p "$STAGE_DIR" /tmp/h250-mac-art "$MNT_DIR"
+
+          T0="$(date +%s)"
+          xcodebuild archive \
+            -project qa-macapp/MacSample.xcodeproj \
+            -scheme MacSample \
+            -configuration Release \
+            -archivePath "$ARCH_PATH" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            SKIP_INSTALL=NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+          T1="$(date +%s)"
+          printf 'MAC_ARCHIVE_SEC=%s\n' "$((T1 - T0))"
+
+          APP_DIR="$ARCH_PATH/Products/Applications/MacSample.app"
+          APP_BIN="$APP_DIR/Contents/MacOS/MacSample"
+          DSYM_BIN="$ARCH_PATH/dSYMs/MacSample.app.dSYM"
+          APP_UUID="$(dwarfdump --uuid "$APP_BIN" | awk '{print $2}' | sort | tr '\n' ',' | sed 's/,$//')"
+          DSYM_UUID="$(dwarfdump --uuid "$DSYM_BIN" | awk '{print $2}' | sort | tr '\n' ',' | sed 's/,$//')"
+          test -n "$APP_UUID"
+          test "$APP_UUID" = "$DSYM_UUID"
+          printf 'UUID_MATCH=YES\n'
+
+          codesign --verify --deep --strict "$APP_DIR"
+          printf 'CODESIGN_OK=YES\n'
+
+          cp -R "$APP_DIR" "$STAGE_DIR/"
+          T2="$(date +%s)"
+          hdiutil create -volname "MacSample" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          T3="$(date +%s)"
+          printf 'DMG_CREATE_SEC=%s\n' "$((T3 - T2))"
+          DMG_BYTES="$(stat -f%z "$DMG_PATH")"
+          printf 'DMG_BYTES=%s\n' "$DMG_BYTES"
+
+          hdiutil attach "$DMG_PATH" -mountpoint "$MNT_DIR" -nobrowse -readonly
+          ORIG_SHA="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+          MNT_SHA="$(shasum -a 256 "$MNT_DIR/MacSample.app/Contents/MacOS/MacSample" | awk '{print $1}')"
+          hdiutil detach "$MNT_DIR"
+          test "$ORIG_SHA" = "$MNT_SHA"
+          printf 'DMG_MOUNT_SHA_MATCH=YES\n'
+          printf 'HEAVY_250_MAC_OK=YES\n'
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: h250-macos-dmg
+          path: /tmp/h250-mac-art/MacSample.dmg
+          retention-days: 1
